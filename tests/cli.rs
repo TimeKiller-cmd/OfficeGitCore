@@ -427,7 +427,7 @@ fn json_and_version() {
 }
 
 #[test]
-fn core_diff_preserves_adapter_changes_and_unsupported() {
+fn semantic_diff_preserves_group_connector_and_unsupported_contracts() {
     let ws = Workspace::new();
     let python = std::env::var_os("OFFICEGIT_PYTHON").unwrap_or_else(|| "python".into());
     let fixtures = r#"
@@ -619,6 +619,87 @@ print("|".join(map(str, ppt_ids)))
     assert_eq!(
         line_changes[0].get("type").and_then(J::str),
         Some("shape_added")
+    );
+}
+
+#[test]
+fn core_diff_preserves_adapter_changes_and_unsupported() {
+    let ws = Workspace::new();
+    let python = std::env::var_os("OFFICEGIT_PYTHON").unwrap_or_else(|| "python".into());
+    let generate = r#"
+import sys
+from zipfile import ZIP_DEFLATED, ZipFile
+ns = "http://schemas.microsoft.com/office/visio/2012/main"
+rns = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+pkg = "http://schemas.openxmlformats.org/package/2006/relationships"
+pages = f'<Pages xmlns="{ns}" xmlns:r="{rns}"><Page ID="0" Name="Main"><Rel r:id="rId1"/></Page></Pages>'
+rels = f'<Relationships xmlns="{pkg}"><Relationship Id="rId1" Type="http://schemas.microsoft.com/visio/2010/relationships/page" Target="page1.xml"/></Relationships>'
+page = f'<PageContents xmlns="{ns}"><Shapes><Shape ID="1" Name="Node"><Text>{sys.argv[2]}</Text></Shape><Shape ID="10" Name="Line"><Cell N="BeginX" V="2"/><Cell N="BeginY" V="3"/><Cell N="EndX" V="{sys.argv[3]}"/><Cell N="EndY" V="3"/></Shape></Shapes><Connects><Connect FromSheet="10" FromCell="EndX" ToSheet="1" ToCell="{sys.argv[4]}" ToPart="3"/></Connects></PageContents>'
+with ZipFile(sys.argv[1], 'w', ZIP_DEFLATED) as archive:
+    archive.writestr('visio/pages/pages.xml', pages)
+    archive.writestr('visio/pages/_rels/pages.xml.rels', rels)
+    archive.writestr('visio/pages/page1.xml', page)
+"#;
+    let file = "connected.vsdx";
+    let path = ws.0.join(file);
+    let create = |text: &str, end_x: &str, port: &str| {
+        let output = Command::new(&python)
+            .args(["-B", "-c", generate])
+            .arg(&path)
+            .arg(text)
+            .arg(end_x)
+            .arg(port)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    create("Before", "5", "Connections.X1");
+    ws.call(&["init"], 0);
+    ws.call(&["add", file], 0);
+    let first = ws.call(&["commit", file, "-m", "before"], 0);
+    let first_id = value(&first, "rev_id").to_owned();
+    create("After", "8", "Connections.X2");
+    let second = ws.call(&["commit", file, "-m", "after"], 0);
+    let second_id = value(&second, "rev_id").to_owned();
+    let diff = ws.call_with_python(
+        &["diff", file, "--from", &first_id, "--to", &second_id],
+        0,
+        Some(python.to_str().unwrap()),
+    );
+    let changes = match diff.get("changes") {
+        Some(J::Arr(changes)) => changes,
+        _ => panic!("Expected semantic changes"),
+    };
+    assert!(
+        changes
+            .iter()
+            .any(|change| { change.get("type").and_then(J::str) == Some("text_change") })
+    );
+    let topology = changes
+        .iter()
+        .find(|change| change.get("type").and_then(J::str) == Some("topology_change"))
+        .unwrap();
+    assert_eq!(topology.get("connector_id").and_then(J::str), Some("10"));
+    assert_eq!(
+        topology.get("before").unwrap().get("end").and_then(J::str),
+        Some("1")
+    );
+    assert_eq!(
+        topology.get("after").unwrap().get("end").and_then(J::str),
+        Some("1")
+    );
+    assert_eq!(
+        diff.get("unsupported").unwrap(),
+        &J::Arr(vec![
+            s("shapesheet_formulas"),
+            s("layers"),
+            s("masters"),
+            s("connector_routing"),
+        ])
     );
 }
 
