@@ -17,12 +17,16 @@ if ($LASTEXITCODE -ne 0) { throw "编译失败：$LASTEXITCODE" }
 
 ## 离线 COM 验证
 
+深层回归探针对照本机互操作程序集检查 IDTExtensibility2、Ribbon、任务窗格工厂及窗格接口的 IID、方法顺序、参数与返回值封送、可选父窗口和 DISPID；通过进程内 COM 对象调用 OnConnection 和任务窗格工厂通知入口，检查 Ribbon 回调名称及已保存、未保存、无活动工作簿、窗口切换和 COM 异常状态。
+
+测试还会运行真实的历史窗格控件并确认未保存工作簿在调用状态查询或提交服务前被拒绝。真实 Office 的任务窗格工厂实例传入和任务窗格创建仍未验证，须由独立宿主测试补齐。
+
 在本目录编译加载项后，使用本机的 Microsoft `Extensibility.dll` 和 Office PIA `office.dll` 运行探针。两者只供验证，加载项本身不引用它们。以下路径以本机全局程序集缓存中的 Office PIA 15.0 为例：
 
 ~~~powershell
 $extensibility = "$env:windir\assembly\GAC\Extensibility\7.0.3300.0__b03f5f7f11d50a3a\extensibility.dll"
 $office = "$env:windir\assembly\GAC_MSIL\office\15.0.0.0__71e9bce111e9429c\OFFICE.DLL"
-& $csc /nologo /target:exe /platform:x64 /langversion:5 /warn:4 /warnaserror+ /r:System.Xml.Linq.dll /out:bin\Probe.exe tests\Probe.cs
+& $csc /nologo /target:exe /platform:x64 /langversion:5 /warn:4 /warnaserror+ /r:System.Xml.Linq.dll /r:System.Windows.Forms.dll /out:bin\Probe.exe tests\Probe.cs
 if ($LASTEXITCODE -ne 0) { throw "探针编译失败：$LASTEXITCODE" }
 & .\bin\Probe.exe $extensibility $office (Resolve-Path '.\bin\OfficeGit.ExcelAddin.dll').Path
 if ($LASTEXITCODE -ne 0) { throw "COM 验证失败：$LASTEXITCODE" }

@@ -2,10 +2,62 @@ using System;
 using System.Linq;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Threading.Tasks;
+using System.Linq.Expressions;
 using System.Xml.Linq;
 
-internal static class Probe
+public static class Probe
 {
+    [ComVisible(true), Guid("CC37B8C0-8695-45BF-9002-7A4D5B529C6E"), InterfaceType(ComInterfaceType.InterfaceIsDual)]
+    public interface IProbeApplication
+    {
+        object ActiveWindow { [DispId(1)] [return: MarshalAs(UnmanagedType.IDispatch)] get; }
+        object ActiveWorkbook { [DispId(2)] [return: MarshalAs(UnmanagedType.IDispatch)] get; }
+    }
+
+    [ComVisible(true), Guid("18727F67-1C02-4C09-99E6-1262776B756D"), InterfaceType(ComInterfaceType.InterfaceIsDual)]
+    public interface IProbeWindow
+    {
+        [DispId(1)] int Hwnd { get; }
+    }
+
+    [ComVisible(true), Guid("9512A97E-7706-49CA-A8B1-5B0AB63B6144"), InterfaceType(ComInterfaceType.InterfaceIsDual)]
+    public interface IProbeWorkbook
+    {
+        string FullName { [DispId(1)] [return: MarshalAs(UnmanagedType.BStr)] get; }
+        [DispId(2)] bool Saved { get; }
+    }
+
+    [ComVisible(true), ClassInterface(ClassInterfaceType.None)]
+    public sealed class ProbeApplication : IProbeApplication
+    {
+        public object ActiveWindow { get; set; }
+        private object activeWorkbook;
+        public object ActiveWorkbook
+        {
+            get
+            {
+                if (ThrowComException) throw new COMException("Expected probe COM exception.");
+                return activeWorkbook;
+            }
+            set { activeWorkbook = value; }
+        }
+        public bool ThrowComException { get; set; }
+    }
+
+    [ComVisible(true), ClassInterface(ClassInterfaceType.None)]
+    public sealed class ProbeWindow : IProbeWindow
+    {
+        public int Hwnd { get; set; }
+    }
+
+    [ComVisible(true), ClassInterface(ClassInterfaceType.None)]
+    public sealed class ProbeWorkbook : IProbeWorkbook
+    {
+        public string FullName { get; set; }
+        public bool Saved { get; set; }
+    }
+
     [UnmanagedFunctionPointer(CallingConvention.StdCall)]
     private delegate int GetNames(IntPtr self, ref Guid iid,
         [MarshalAs(UnmanagedType.LPArray, ArraySubType = UnmanagedType.LPWStr)] string[] names,
@@ -19,6 +71,10 @@ internal static class Probe
 
     [UnmanagedFunctionPointer(CallingConvention.StdCall)]
     private delegate int FactoryAvailable(IntPtr self, IntPtr factory);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int ConnectApplication(IntPtr self, [MarshalAs(UnmanagedType.IDispatch)] object application,
+        int mode, [MarshalAs(UnmanagedType.IDispatch)] object addin, ref IntPtr custom);
 
     private static void Require(bool passed, string operation)
     {
@@ -119,8 +175,29 @@ internal static class Probe
             {
                 foreach (var method in lifecycle)
                     CheckName(lifetime, method.Name, AttributeOf<DispIdAttribute>(method).Value);
-                var startup = (StartupComplete)Marshal.GetDelegateForFunctionPointer(Slot(lifetime, 10), typeof(StartupComplete));
+                var onConnection = (ConnectApplication)Marshal.GetDelegateForFunctionPointer(Slot(lifetime, 7), typeof(ConnectApplication));
+                var application = new ProbeApplication
+                {
+                    ActiveWindow = new ProbeWindow { Hwnd = 27 },
+                    ActiveWorkbook = new ProbeWorkbook { FullName = @"C:\probe\saved.xlsx", Saved = true }
+                };
                 IntPtr custom = IntPtr.Zero;
+                Console.WriteLine("Probe: calling OnConnection with managed mock IDispatch.");
+                CheckHResult(onConnection(lifetime, application, 1, null, ref custom), "OnConnection vtable and IDispatch marshalling");
+                Console.WriteLine("Probe: OnConnection passed.");
+                CheckWorkbookState(connect, 27, @"C:\probe\saved.xlsx", true, "Excel 已保存");
+                ((ProbeWorkbook)application.ActiveWorkbook).Saved = false;
+                CheckWorkbookState(connect, 27, @"C:\probe\saved.xlsx", false, "Excel 有未保存修改");
+                CheckUnsavedCommitGuard(connect.GetType().Assembly);
+                ((ProbeApplication)application).ThrowComException = true;
+                CheckWorkbookState(connect, 27, null, false, "暂时无法读取工作簿状态");
+                ((ProbeApplication)application).ThrowComException = false;
+                ((ProbeApplication)application).ActiveWorkbook = null;
+                CheckWorkbookState(connect, 27, null, false, "没有活动工作簿");
+                ((ProbeApplication)application).ActiveWindow = new ProbeWindow { Hwnd = 28 };
+                CheckWorkbookState(connect, 27, null, false, "请激活此窗格所在的工作簿窗口");
+
+                var startup = (StartupComplete)Marshal.GetDelegateForFunctionPointer(Slot(lifetime, 10), typeof(StartupComplete));
                 CheckHResult(startup(lifetime, ref custom), "OnStartupComplete vtable call");
             }
             finally { Marshal.Release(lifetime); }
@@ -162,6 +239,51 @@ internal static class Probe
             finally { Marshal.Release(dispatch); }
         }
         finally { Marshal.Release(unknown); }
+    }
+
+    private static void CheckWorkbookState(object connect, int windowId, string expectedPath, bool expectedSaved, string expectedLabel)
+    {
+        var method = connect.GetType().GetMethod("ReadWorkbook", BindingFlags.Instance | BindingFlags.NonPublic);
+        var state = method.Invoke(connect, new object[] { windowId });
+        var type = state.GetType();
+        var path = (string)type.GetField("Path", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(state);
+        var saved = (bool)type.GetField("Saved", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(state);
+        var label = (string)type.GetField("Label", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(state);
+        Require(path == expectedPath && saved == expectedSaved && label.IndexOf(expectedLabel, StringComparison.Ordinal) >= 0,
+            "Workbook state: " + label);
+        Console.WriteLine("Workbook: {0}", label);
+    }
+
+    private static object CreateUnsavedWorkbookState()
+    {
+        var state = Activator.CreateInstance(workbookStateType, true);
+        workbookStateType.GetField("Path", BindingFlags.Instance | BindingFlags.NonPublic).SetValue(state, @"C:\probe\unsaved.xlsx");
+        workbookStateType.GetField("Label", BindingFlags.Instance | BindingFlags.NonPublic).SetValue(state, "unsaved.xlsx · Excel 有未保存修改");
+        workbookStateType.GetField("Saved", BindingFlags.Instance | BindingFlags.NonPublic).SetValue(state, false);
+        return state;
+    }
+
+    private static Type workbookStateType;
+
+    private static void CheckUnsavedCommitGuard(Assembly addin)
+    {
+        workbookStateType = addin.GetType("OfficeGit.ExcelAddin.WorkbookState", true);
+        var paneType = addin.GetType("OfficeGit.ExcelAddin.HistoryPaneControl", true);
+        var pane = Activator.CreateInstance(paneType, true);
+        var readerType = typeof(Func<>).MakeGenericType(workbookStateType);
+        var stateFactory = Expression.Lambda(readerType, Expression.Convert(
+            Expression.Call(typeof(Probe).GetMethod("CreateUnsavedWorkbookState", BindingFlags.Static | BindingFlags.NonPublic)),
+            workbookStateType)).Compile();
+        paneType.GetMethod("Bind", BindingFlags.Instance | BindingFlags.NonPublic).Invoke(pane, new[] { stateFactory });
+        paneType.GetField("displayedPath", BindingFlags.Instance | BindingFlags.NonPublic)
+            .SetValue(pane, @"C:\probe\unsaved.xlsx");
+        ((Task)paneType.GetMethod("RefreshAsync", BindingFlags.Instance | BindingFlags.NonPublic)
+            .Invoke(pane, new object[] { true })).GetAwaiter().GetResult();
+        var state = (System.Windows.Forms.Label)paneType.GetField("state", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(pane);
+        Require(state.Text.IndexOf("请先在 Excel 中保存工作簿", StringComparison.Ordinal) >= 0,
+            "unsaved workbook commit guard");
+        Console.WriteLine("PASS: unsaved workbook rejected before OfficeGit status or commit calls.");
+        ((IDisposable)pane).Dispose();
     }
 
     [STAThread]
