@@ -17,22 +17,31 @@ if ($LASTEXITCODE -ne 0) { throw "编译失败：$LASTEXITCODE" }
 
 ## 离线 COM 验证
 
-深层回归探针对照本机互操作程序集检查 IDTExtensibility2、Ribbon、任务窗格工厂及窗格接口的 IID、方法顺序、参数与返回值封送、可选父窗口和 DISPID；通过进程内 COM 对象调用 OnConnection 和任务窗格工厂通知入口，检查 Ribbon 回调名称及已保存、未保存、无活动工作簿、窗口切换和 COM 异常状态。
-
-测试还会运行真实的历史窗格控件并确认未保存工作簿在调用状态查询或提交服务前被拒绝。真实 Office 的任务窗格工厂实例传入和任务窗格创建仍未验证，须由独立宿主测试补齐。
+离线测试对照本机互操作程序集检查 COM IID、方法顺序、参数/返回封送和 DISPID。纯模拟宿主以 x86/x64 探针进程和合成工作簿运行：通过 IDispatch::Invoke 调用三条 Ribbon 回调，使用模拟 CTP 工厂/窗格验证 ProgID、标题、父窗口、宽度、显示状态、同窗口复用及跨窗口隔离；本地 fake Core 可执行文件记录 JSON 协议下的 status、log、commit 调用。探针检查未保存身份不触发 Core 查询/提交，以及已保存身份、提交说明、预期 head 和 status→commit→status→log 次序。状态及 WinForms continuation 在 STA 测试中由 Application.DoEvents 泵送，不改生产同步路径。
 
 在本目录编译加载项后，使用本机的 Microsoft `Extensibility.dll` 和 Office PIA `office.dll` 运行探针。两者只供验证，加载项本身不引用它们。以下路径以本机全局程序集缓存中的 Office PIA 15.0 为例：
 
 ~~~powershell
 $extensibility = "$env:windir\assembly\GAC\Extensibility\7.0.3300.0__b03f5f7f11d50a3a\extensibility.dll"
 $office = "$env:windir\assembly\GAC_MSIL\office\15.0.0.0__71e9bce111e9429c\OFFICE.DLL"
-& $csc /nologo /target:exe /platform:x64 /langversion:5 /warn:4 /warnaserror+ /r:System.Xml.Linq.dll /r:System.Windows.Forms.dll /out:bin\Probe.exe tests\Probe.cs
-if ($LASTEXITCODE -ne 0) { throw "探针编译失败：$LASTEXITCODE" }
-& .\bin\Probe.exe $extensibility $office (Resolve-Path '.\bin\OfficeGit.ExcelAddin.dll').Path
-if ($LASTEXITCODE -ne 0) { throw "COM 验证失败：$LASTEXITCODE" }
+$csc = "$env:windir\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+$evidence = 'D:\tools\_scratch\2026-12\officegit-closedloop\tmp\e01-offline-callback-ctpfactory-20261231'
+New-Item -ItemType Directory -Force -Path $evidence | Out-Null
+$env:TEMP = $evidence
+$env:TMP = $evidence
+$addin = Join-Path $evidence 'OfficeGit.ExcelAddin.dll'
+& $csc /nologo /target:library /platform:anycpu /langversion:5 /codepage:65001 /warn:4 /warnaserror+ /out:$addin /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:Microsoft.CSharp.dll /r:System.Web.Extensions.dll Connect.cs HistoryPaneControl.cs OfficeGitBridge.cs
+if ($LASTEXITCODE -ne 0) { throw "加载项编译失败：$LASTEXITCODE" }
+foreach ($arch in @('x86', 'x64')) {
+    $probe = Join-Path $evidence "Probe-$arch.exe"
+    & $csc /nologo /target:exe "/platform:$arch" /langversion:5 /codepage:65001 /warn:4 /warnaserror+ /out:$probe /r:System.Xml.Linq.dll /r:System.Windows.Forms.dll /r:System.Web.Extensions.dll "/r:$addin" tests\Probe.cs
+    if ($LASTEXITCODE -ne 0) { throw "$arch 探针编译失败：$LASTEXITCODE" }
+    & $probe $extensibility $office $addin
+    if ($LASTEXITCODE -ne 0) { throw "$arch COM 验证失败：$LASTEXITCODE" }
+}
 ~~~
 
-也可用 `/platform:x86` 编译探针，验证 32 位进程。探针对照本机互操作程序集检查接口 IID、方法顺序、参数封送和 DISPID，再通过进程内 COM 对象检查生命周期、Ribbon、任务窗格消费入口及三个按钮的默认分派解析。它不注册加载项、不启动 Excel，也不替代真实 Excel 中的按钮点击和窗格创建测试。
+探针输出包括每次 IDispatch::Invoke 的 DISPID、参数数和 HRESULT；每次执行的合成 Core JSONL 记录与探针 EXE 一并放入隔离证据目录。探针不会注册加载项、启动 Excel 或使用真实工作簿。Office 实际 ICTPFactory 实例传入、Ribbon 按钮点击和真实任务窗格创建仍缺测，不得据此声称真实 Excel 宿主验收通过。
 
 ## 手动注册与注销
 

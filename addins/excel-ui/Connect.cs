@@ -35,7 +35,7 @@ namespace OfficeGit.ExcelAddin
         [DispId(1)] void CTPFactoryAvailable([In, MarshalAs(UnmanagedType.Interface)] ICTPFactory factory);
     }
 
-    [ComImport, Guid("000C033D-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsDual)]
+    [ComVisible(true), Guid("000C033D-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsDual)]
     public interface ICTPFactory
     {
         [DispId(1)] [return: MarshalAs(UnmanagedType.Interface)]
@@ -43,7 +43,7 @@ namespace OfficeGit.ExcelAddin
             [In, MarshalAs(UnmanagedType.BStr)] string title, [In, Optional, MarshalAs(UnmanagedType.Struct)] object parent);
     }
 
-    [ComImport, Guid("000C033B-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsDual)]
+    [ComVisible(true), Guid("000C033B-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsDual)]
     public interface _CustomTaskPane
     {
         string Title { [DispId(0)] [return: MarshalAs(UnmanagedType.BStr)] get; }
