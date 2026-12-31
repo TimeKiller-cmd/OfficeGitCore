@@ -23,13 +23,19 @@ impl Workspace {
         Self(root)
     }
     fn call(&self, args: &[&str], code: i32) -> J {
-        let result = Command::new(env!("CARGO_BIN_EXE_officegit"))
+        self.call_with_python(args, code, None)
+    }
+    fn call_with_python(&self, args: &[&str], code: i32, python: Option<&str>) -> J {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_officegit"));
+        command
             .args(args)
             .arg("--workspace")
             .arg(&self.0)
-            .arg("--json")
-            .output()
-            .unwrap();
+            .arg("--json");
+        if let Some(python) = python {
+            command.env("OFFICEGIT_PYTHON", python);
+        }
+        let result = command.output().unwrap();
         let stdout = String::from_utf8(result.stdout).unwrap();
         assert_eq!(
             result.status.code(),
@@ -55,6 +61,190 @@ impl Drop for Workspace {
 }
 fn value<'a>(object: &'a J, key: &str) -> &'a str {
     object.get(key).and_then(J::str).unwrap()
+}
+
+fn python_312(source: &str, args: &[&str]) -> String {
+    let output = Command::new("py")
+        .args(["-3.12", "-I", "-B", "-c", source])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+fn strings(value: &J) -> Vec<&str> {
+    match value {
+        J::Arr(items) => items.iter().filter_map(J::str).collect(),
+        _ => panic!("Expected JSON array"),
+    }
+}
+
+#[test]
+fn core_diff_preserves_adapter_changes_and_unsupported() {
+    let ws = Workspace::new();
+    let python = python_312("import sys; print(sys.executable)", &[]);
+    let ppt = ws.0.join("report.pptx");
+    let make_ppt = r#"
+import sys
+from pptx import Presentation
+from pptx.util import Inches
+deck = Presentation()
+slide = deck.slides.add_slide(deck.slide_layouts[6])
+group = slide.shapes.add_group_shape()
+label = group.shapes.add_textbox(Inches(1), Inches(1), Inches(2), Inches(1))
+label.text = sys.argv[2]
+deck.save(sys.argv[1])
+"#;
+    let vsd = ws.0.join("diagram.vsdx");
+    let make_vsdx = r#"
+import sys
+from zipfile import ZIP_DEFLATED, ZipFile
+ns = "http://schemas.microsoft.com/office/visio/2012/main"
+rns = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+pkg = "http://schemas.openxmlformats.org/package/2006/relationships"
+pages = f'<Pages xmlns="{ns}" xmlns:r="{rns}"><Page ID="0" Name="Main"><Rel r:id="rId1"/></Page></Pages>'
+rels = f'<Relationships xmlns="{pkg}"><Relationship Id="rId1" Type="http://schemas.microsoft.com/visio/2010/relationships/page" Target="page1.xml"/></Relationships>'
+page = f'<PageContents xmlns="{ns}"><Shapes><Shape ID="1" Name="Node"><Cell N="PinX" V="2"/><Cell N="PinY" V="3"/><Text>{sys.argv[2]}</Text></Shape><Shape ID="10" Name="Line"><Cell N="BeginX" V="2"/><Cell N="BeginY" V="3"/><Cell N="EndX" V="{sys.argv[3]}"/><Cell N="EndY" V="3"/></Shape></Shapes></PageContents>'
+with ZipFile(sys.argv[1], 'w', ZIP_DEFLATED) as archive:
+    archive.writestr('visio/pages/pages.xml', pages)
+    archive.writestr('visio/pages/_rels/pages.xml.rels', rels)
+    archive.writestr('visio/pages/page1.xml', page)
+"#;
+
+    ws.call(&["init"], 0);
+    for (path, content, file, extension) in [
+        (&ppt, "Before", "report.pptx", "pptx"),
+        (&vsd, "Laser", "diagram.vsdx", "vsdx"),
+    ] {
+        let create = if extension == "pptx" {
+            make_ppt
+        } else {
+            make_vsdx
+        };
+        python_312(create, &[path.to_str().unwrap(), content, "5"]);
+        ws.call(&["add", file], 0);
+        let first = ws.call(&["commit", file, "-m", "before"], 0);
+        let first_id = value(&first, "rev_id").to_owned();
+        let changed = if extension == "pptx" {
+            "After"
+        } else {
+            "Updated"
+        };
+        let end_x = if extension == "pptx" { "5" } else { "8" };
+        python_312(create, &[path.to_str().unwrap(), changed, end_x]);
+        let second = ws.call(&["commit", file, "-m", "after"], 0);
+        let second_id = value(&second, "rev_id").to_owned();
+        let diff = ws.call_with_python(
+            &["diff", file, "--from", &first_id, "--to", &second_id],
+            0,
+            Some(&python),
+        );
+        let changes = match diff.get("changes") {
+            Some(J::Arr(changes)) => changes,
+            _ => panic!("Expected adapter changes"),
+        };
+        let kinds: Vec<_> = changes.iter().map(|change| value(change, "type")).collect();
+        if extension == "pptx" {
+            assert_eq!(kinds, ["text_change"]);
+            assert_eq!(value(&changes[0], "before"), "Before");
+            assert_eq!(value(&changes[0], "after"), "After");
+            assert_eq!(
+                strings(diff.get("unsupported").unwrap()),
+                [
+                    "animations",
+                    "master_layouts",
+                    "media_streams",
+                    "group_structure"
+                ]
+            );
+        } else {
+            assert!(kinds.contains(&"text_change"));
+            assert!(kinds.contains(&"topology_change"));
+            let connector = changes
+                .iter()
+                .find(|change| change.get("connector_id").and_then(J::str) == Some("10"))
+                .unwrap();
+            assert_eq!(
+                connector
+                    .get("before")
+                    .unwrap()
+                    .get("end_position")
+                    .unwrap()
+                    .get("x")
+                    .and_then(J::str),
+                Some("5")
+            );
+            assert_eq!(
+                connector
+                    .get("after")
+                    .unwrap()
+                    .get("end_position")
+                    .unwrap()
+                    .get("x")
+                    .and_then(J::str),
+                Some("8")
+            );
+            assert_eq!(
+                strings(diff.get("unsupported").unwrap()),
+                [
+                    "shapesheet_formulas",
+                    "layers",
+                    "masters",
+                    "connector_routing"
+                ]
+            );
+        }
+    }
+}
+
+#[test]
+fn failed_adapter_diff_preserves_original_history_and_snapshots() {
+    let ws = Workspace::new();
+    let python = python_312("import sys; print(sys.executable)", &[]);
+    let file = "invalid.pptx";
+    let path = ws.0.join(file);
+    let first_bytes = b"invalid first package";
+    fs::write(&path, first_bytes).unwrap();
+    ws.call(&["init"], 0);
+    let document = ws.call(&["add", file], 0);
+    let first = ws.call(&["commit", file, "-m", "first"], 0);
+    fs::write(&path, b"invalid second package").unwrap();
+    let second = ws.call(&["commit", file, "-m", "second"], 0);
+    let document_id = value(&document, "documentId");
+    let history_path =
+        ws.0.join(".officegit/revisions")
+            .join(format!("{document_id}.json"));
+    let history = fs::read(&history_path).unwrap();
+    let current = fs::read(&path).unwrap();
+    let error = ws.call_with_python(
+        &[
+            "diff",
+            file,
+            "--from",
+            value(&first, "rev_id"),
+            "--to",
+            value(&second, "rev_id"),
+        ],
+        9,
+        Some(&python),
+    );
+    assert_eq!(value(&error, "code"), "ADAPTER_ERROR");
+    assert_eq!(fs::read(&history_path).unwrap(), history);
+    assert_eq!(fs::read(&path).unwrap(), current);
+    let objects = ws.0.join(".officegit/objects");
+    assert_eq!(
+        fs::read(objects.join(value(&first, "digest_sha256"))).unwrap(),
+        first_bytes
+    );
+    assert_eq!(
+        fs::read(objects.join(value(&second, "digest_sha256"))).unwrap(),
+        current
+    );
 }
 
 #[test]
