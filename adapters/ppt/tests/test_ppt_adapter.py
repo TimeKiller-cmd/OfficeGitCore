@@ -81,6 +81,28 @@ class PptAdapterTest(unittest.TestCase):
         self.assertIsInstance(payload["changes"], list)
         self.assertIsInstance(payload["unsupported"], list)
 
+    def test_nested_group_text_change_preserves_slide_and_shape_id(self):
+        before = self.root / "before.pptx"
+        after = self.root / "after.pptx"
+        prs = self._make_deck(before)
+        slide = prs.slides[0]
+        group = slide.shapes.add_group_shape()
+        inner = group.shapes.add_group_shape()
+        label = inner.shapes.add_textbox(Inches(1), Inches(2), Inches(2), Inches(1))
+        label.text = "Before"
+        prs.save(before)
+        label.text = "After"
+        prs.save(after)
+
+        result = ppt_diff.diff_presentations(before, after)
+        self.assertTrue(result["changed"])
+        self.assertEqual(len(result["changes"]), 1)
+        change = result["changes"][0]
+        self.assertEqual((change["type"], change["slide_id"], change["shape_id"]),
+                         ("text_change", slide.slide_id, str(label.shape_id)))
+        self.assertEqual((change["before"], change["after"]), ("Before", "After"))
+        self.assertEqual(ppt_diff.diff_presentations(before, before)["changes"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

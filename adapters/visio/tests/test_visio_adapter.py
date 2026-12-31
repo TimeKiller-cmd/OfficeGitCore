@@ -16,7 +16,24 @@ R_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 PKG_R = "http://schemas.openxmlformats.org/package/2006/relationships"
 
 
-def _write_vsdx(path: Path, *, text_a: str = "Laser", pin_x_a: str = "2.0", end_target: str = "2") -> None:
+def _write_vsdx(path: Path, *, text_a: str = "Laser", pin_x_a: str = "2.0",
+                end_target: str = "2", end_port: str = "PinX", end_part: str = "3",
+                has_connector: bool = True, glue_begin: bool = True, glue_end: bool = True,
+                end_x: str = "5.0", reverse_glue: bool = False) -> None:
+    connector = (
+        '<Shape ID="10" Name="Link1"><Text/>'
+        '<Cell N="BeginX" V="2.0"/><Cell N="BeginY" V="3.0"/>'
+        f'<Cell N="EndX" V="{end_x}"/><Cell N="EndY" V="3.0"/>'
+        '</Shape>'
+    ) if has_connector else ""
+    glue = []
+    if has_connector and glue_begin:
+        glue.append('<Connect FromSheet="10" FromCell="BeginX" ToSheet="1" ToCell="PinX" ToPart="3"/>')
+    if has_connector and glue_end:
+        glue.append(f'<Connect FromSheet="10" FromCell="EndX" ToSheet="{end_target}" '
+                    f'ToCell="{end_port}" ToPart="{end_part}"/>')
+    if reverse_glue:
+        glue.reverse()
     pages_xml = (
         f'<?xml version="1.0" encoding="utf-8"?>'
         f'<Pages xmlns="{NS}" xmlns:r="{R_NS}">'
@@ -35,11 +52,10 @@ def _write_vsdx(path: Path, *, text_a: str = "Laser", pin_x_a: str = "2.0", end_
         f'<Shape ID="1" Name="NodeA"><Cell N="PinX" V="{pin_x_a}"/><Cell N="PinY" V="3.0"/><Text>{text_a}</Text></Shape>'
         f'<Shape ID="2" Name="NodeB"><Cell N="PinX" V="5.0"/><Cell N="PinY" V="3.0"/><Text>Detector</Text></Shape>'
         f'<Shape ID="3" Name="NodeC"><Cell N="PinX" V="8.0"/><Cell N="PinY" V="3.0"/><Text>FPGA</Text></Shape>'
-        f'<Shape ID="10" Name="Link1"><Text/></Shape>'
+        f'{connector}'
         f'</Shapes>'
         f'<Connects>'
-        f'<Connect FromSheet="10" FromCell="BeginX" ToSheet="1" ToCell="PinX"/>'
-        f'<Connect FromSheet="10" FromCell="EndX" ToSheet="{end_target}" ToCell="PinX"/>'
+        f'{"".join(glue)}'
         f'</Connects>'
         f'</PageContents>'
     )
@@ -74,6 +90,58 @@ class VisioAdapterTest(unittest.TestCase):
 
         r_topo = visio_diff.diff_visio(base, rewired)
         self.assertEqual([c["type"] for c in r_topo["changes"]], ["topology_change"])
+        self.assertEqual((r_topo["changes"][0]["before"]["end"],
+                          r_topo["changes"][0]["after"]["end"]), ("2", "3"))
+
+    def test_port_change_on_same_target_and_glue_order_independence(self):
+        before = self.root / "before.vsdx"
+        after = self.root / "after.vsdx"
+        _write_vsdx(before, end_port="Connections.X1", end_part="100")
+        _write_vsdx(after, end_port="Connections.X1", end_part="100", reverse_glue=True)
+        self.assertEqual(visio_diff.diff_visio(before, after)["changes"], [])
+        for cell, part in (("Connections.X2", "100"), ("Connections.X1", "101")):
+            with self.subTest(cell=cell, part=part):
+                _write_vsdx(after, end_port=cell, end_part=part)
+                change, = visio_diff.diff_visio(before, after)["changes"]
+                self.assertEqual((change["type"], change["connector_id"]), ("topology_change", "10"))
+                self.assertEqual(change["before"]["end"], change["after"]["end"])
+                self.assertEqual(change["after"]["end_glue"],
+                                 [{"to_sheet": "2", "to_cell": cell, "to_part": part}])
+
+    def test_unglued_connector_is_an_entity_when_added_and_deleted(self):
+        before = self.root / "before.vsdx"
+        after = self.root / "after.vsdx"
+        _write_vsdx(before, has_connector=False)
+        _write_vsdx(after, glue_begin=False, glue_end=False)
+        for left, right, absent, present in ((before, after, "before", "after"),
+                                             (after, before, "after", "before")):
+            changes = visio_diff.diff_visio(left, right)["changes"]
+            topology, = (change for change in changes if change["type"] == "topology_change")
+            self.assertEqual(topology["connector_id"], "10")
+            self.assertIsNone(topology[absent])
+            self.assertIsNone(topology[present]["begin"])
+            self.assertIsNone(topology[present]["end"])
+            self.assertEqual(topology[present]["end_position"], {"x": "5.0", "y": "3.0"})
+
+    def test_distinguishes_ungluing_from_deletion_and_tracks_free_endpoint(self):
+        before = self.root / "before.vsdx"
+        after = self.root / "after.vsdx"
+        _write_vsdx(before)
+        _write_vsdx(after, end_x="8.0")
+        self.assertEqual(visio_diff.diff_visio(before, after)["changes"], [])
+
+        _write_vsdx(after, glue_begin=False, glue_end=False)
+        change, = visio_diff.diff_visio(before, after)["changes"]
+        self.assertEqual(change["type"], "topology_change")
+        self.assertEqual((change["before"]["begin"], change["before"]["end"]), ("1", "2"))
+        self.assertEqual((change["after"]["begin"], change["after"]["end"]), (None, None))
+
+        _write_vsdx(before, glue_end=False)
+        _write_vsdx(after, glue_end=False, end_x="8.0")
+        change, = visio_diff.diff_visio(before, after)["changes"]
+        self.assertEqual(change["type"], "topology_change")
+        self.assertEqual(change["before"]["end_position"], {"x": "5.0", "y": "3.0"})
+        self.assertEqual(change["after"]["end_position"], {"x": "8.0", "y": "3.0"})
 
     def test_cli_json_output(self):
         a = self.root / "a.vsdx"

@@ -14,6 +14,7 @@ from lxml import etree
 VISIO_NS = "http://schemas.microsoft.com/office/visio/2012/main"
 REL_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 PKG_REL_NS = "http://schemas.openxmlformats.org/package/2006/relationships"
+ENDPOINTS = {"BeginX": "begin", "BeginY": "begin", "EndX": "end", "EndY": "end"}
 
 
 def _local(tag: str) -> str:
@@ -23,6 +24,39 @@ def _local(tag: str) -> str:
 def _parse_xml(zf: ZipFile, member: str) -> etree._Element:
     parser = etree.XMLParser(resolve_entities=False, no_network=True)
     return etree.fromstring(zf.read(member), parser=parser)
+
+
+def _read_connectors(page_xml, endpoint_cells):
+    glue = {}
+    for el in page_xml.iter():
+        if _local(el.tag) != "Connect":
+            continue
+        source = el.get("FromSheet")
+        side = ENDPOINTS.get(el.get("FromCell"))
+        target = el.get("ToSheet")
+        if source and side and target:
+            glue.setdefault(source, {}).setdefault(side, set()).add(
+                (target, el.get("ToCell", ""), el.get("ToPart", "")))
+
+    connectors = {}
+    for connector_id in endpoint_cells.keys() | glue.keys():
+        cells = endpoint_cells.get(connector_id, {})
+        state = {}
+        for side in ("begin", "end"):
+            ports = glue.get(connector_id, {}).get(side, ())
+            targets = {port[0] for port in ports}
+            state[side] = next(iter(targets)) if len(targets) == 1 else None
+            if ports:
+                state[f"{side}_glue"] = [
+                    {"to_sheet": target, "to_cell": cell, "to_part": part}
+                    for target, cell, part in sorted(ports)
+                ]
+            else:
+                x, y = (cells.get(side.title() + axis) for axis in ("X", "Y"))
+                if x is not None or y is not None:
+                    state[f"{side}_position"] = {"x": x, "y": y}
+        connectors[connector_id] = state
+    return connectors
 
 
 def _load_vsdx(path: str | Path) -> dict[str, dict]:
@@ -54,6 +88,7 @@ def _load_vsdx(path: str | Path) -> dict[str, dict]:
                 continue
             page_xml = _parse_xml(zf, member)
             shapes: dict[str, dict] = {}
+            endpoint_cells: dict[str, dict] = {}
             for el in page_xml.iter():
                 if _local(el.tag) != "Shape":
                     continue
@@ -62,35 +97,28 @@ def _load_vsdx(path: str | Path) -> dict[str, dict]:
                     continue
                 text_el = next((c for c in el if _local(c.tag) == "Text"), None)
                 text = "".join(text_el.itertext()).strip() if text_el is not None else ""
-                cells = {}
-                for c in el:
-                    if _local(c.tag) == "Cell" and c.get("N") in ("PinX", "PinY", "Width", "Height"):
-                        cells[c.get("N")] = c.get("V", "")
+                cells = {cell.get("N"): cell.get("V") for cell in el
+                         if _local(cell.tag) == "Cell"}
+                endpoints = {name: cells[name] for name in ENDPOINTS if name in cells}
+                if endpoints:
+                    endpoint_cells[sid] = endpoints
                 shapes[sid] = {
                     "name": el.get("Name") or el.get("NameU") or f"Shape-{sid}",
                     "text": text,
-                    "pin_x": cells.get("PinX", ""),
-                    "pin_y": cells.get("PinY", ""),
+                    "pin_x": cells.get("PinX") or "",
+                    "pin_y": cells.get("PinY") or "",
                 }
-            connects: dict[str, dict] = {}
-            for el in page_xml.iter():
-                if _local(el.tag) != "Connect":
-                    continue
-                from_sheet = el.get("FromSheet")
-                from_cell = el.get("FromCell", "")
-                to_sheet = el.get("ToSheet")
-                if not from_sheet or not to_sheet:
-                    continue
-                edge = connects.setdefault(from_sheet, {"begin": None, "end": None})
-                if "Begin" in from_cell:
-                    edge["begin"] = to_sheet
-                elif "End" in from_cell:
-                    edge["end"] = to_sheet
-            pages[page_name] = {"shapes": shapes, "connects": connects}
+            pages[page_name] = {"shapes": shapes, "connectors": _read_connectors(page_xml, endpoint_cells)}
     return pages
 
 
 def diff_visio(before_path: str | Path, after_path: str | Path) -> dict:
+    """Compare page shapes and connector endpoints without resolving masters.
+
+    A connector is evidenced by local endpoint cells or a Begin/End glue row.
+    Topology changes retain begin/end target IDs; glue adds the destination
+    cell and part, while a free endpoint uses the stored coordinates.
+    """
     before = _load_vsdx(before_path)
     after = _load_vsdx(after_path)
     changes: list[dict] = []
@@ -133,8 +161,8 @@ def diff_visio(before_path: str | Path, after_path: str | Path) -> dict:
                     "evidence": "pin_xy",
                 })
 
-        b_conn = before[page_name]["connects"]
-        a_conn = after[page_name]["connects"]
+        b_conn = before[page_name]["connectors"]
+        a_conn = after[page_name]["connectors"]
         for cid in sorted(set(b_conn) | set(a_conn)):
             if b_conn.get(cid) != a_conn.get(cid):
                 changes.append({
@@ -144,14 +172,14 @@ def diff_visio(before_path: str | Path, after_path: str | Path) -> dict:
                     "before": b_conn.get(cid),
                     "after": a_conn.get(cid),
                     "confidence": "high",
-                    "evidence": "connects",
+                    "evidence": "connector_endpoints",
                 })
 
     return {
         "format": "vsdx",
         "changed": bool(changes),
         "changes": changes,
-        "unsupported": ["shapesheet_formulas", "layers", "masters"],
+        "unsupported": ["shapesheet_formulas", "layers", "masters", "connector_routing"],
     }
 
 

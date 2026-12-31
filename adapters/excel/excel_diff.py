@@ -29,6 +29,7 @@ def _value(value):
 class Sheet:
     headers: dict
     rows: dict
+    state: str
 
 
 def _read(path):
@@ -52,14 +53,18 @@ def _read(path):
                     elif cells:
                         rows[number] = cells
                 sheets[sheet.title] = Sheet(
-                    {col: headers.get(col) for col in sorted(columns)}, rows)
+                    {col: headers.get(col) for col in sorted(columns)}, rows, sheet.sheet_state)
         finally:
             book.close()
     return sheets
 
 
+def _is_formula(cell):
+    return cell is not None and cell[0] == "f"
+
+
 def _identity(cell):
-    if cell is None or cell[0] == "f" or cell[1] == "":
+    if cell is None or _is_formula(cell) or cell[1] == "":
         return None
     kind, value = cell
     return kind, bool if isinstance(value, bool) else type(value), value
@@ -77,7 +82,7 @@ def _column_pairs(old, new, emit):
     used = set(pairs.values())
     for col, key in old_ids.items():
         if (col not in pairs and col not in used and col in new_ids
-                and key == new_ids[col]):
+                and (key == new_ids[col] or _is_formula(old[col]) or _is_formula(new[col]))):
             pairs[col] = col
             used.add(col)
     for col in old:
@@ -159,6 +164,18 @@ def _row_indexes(old, new, pairs, selectors, emit):
             "high" if selectors else "medium")
 
 
+def _compare_cell(before, after, *, before_cell, after_cell, evidence, confidence, emit):
+    before_type, before_value = before or (None, None)
+    after_type, after_value = after or (None, None)
+    old_value, new_value = _value(before_value), _value(after_value)
+    if (before_type == after_type and type(before_value) is type(after_value)
+            and old_value == new_value):
+        return
+    emit("formula_change" if "f" in (before_type, after_type) else "value_change",
+         before=old_value, after=new_value, before_cell=before_cell, after_cell=after_cell,
+         before_type=before_type, after_type=after_type, evidence=evidence, confidence=confidence)
+
+
 def _compare_rows(old, new, pairs, alignment, emit):
     old_index, new_index, evidence, confidence = alignment
     for key, old_row in old_index.items():
@@ -168,17 +185,9 @@ def _compare_rows(old, new, pairs, alignment, emit):
             continue
         old_cells, new_cells = old.rows[old_row], new.rows[new_row]
         for col, target in pairs.items():
-            before, after = old_cells.get(col), new_cells.get(target)
-            before_type, before_value = before or (None, None)
-            after_type, after_value = after or (None, None)
-            if (before_type == after_type and type(before_value) is type(after_value)
-                    and _value(before_value) == _value(after_value)):
-                continue
-            emit("formula_change" if "f" in (before_type, after_type) else "value_change",
-                 before=_value(before_value), after=_value(after_value),
-                 before_cell=_address(col, old_row), after_cell=_address(target, new_row),
-                 before_type=before_type, after_type=after_type,
-                 evidence=evidence, confidence=confidence)
+            _compare_cell(old_cells.get(col), new_cells.get(target),
+                          before_cell=_address(col, old_row), after_cell=_address(target, new_row),
+                          evidence=evidence, confidence=confidence, emit=emit)
     for key, new_row in new_index.items():
         if key not in old_index:
             emit("row_added", after=new_row, evidence=evidence, confidence=confidence)
@@ -192,12 +201,21 @@ def diff_workbooks(before_path, after_path, *, key_columns=None):
     Otherwise the first column of the earlier sheet is the key candidate.
     Ambiguous keys suppress row/cell comparison for that sheet. With no
     usable automatic key, positional matches have low confidence.
+    Formula headers do not identify a column; unmatched headers involving
+    formulas can be compared at the same position with low confidence.
+    Worksheet order compares only common worksheet names; a rename is an
+    addition and deletion. Formula expressions are compared, not caches.
     """
     selectors = (key_columns,) if isinstance(key_columns, str) else tuple(key_columns or ())
     if any(not isinstance(selector, str) or not selector for selector in selectors):
         raise ValueError("key columns must be nonempty header names or Excel column letters")
     before, after = _read(before_path), _read(after_path)
     changes = []
+    old_order = [name for name in before if name in after]
+    new_order = [name for name in after if name in before]
+    if old_order != new_order:
+        changes.append(dict(type="sheet_order_change", before=old_order, after=new_order,
+                            evidence="common_worksheet_order", confidence="high"))
     for name in dict.fromkeys((*before, *after)):
         def emit(kind, *, evidence, confidence="high", **details):
             changes.append(dict(type=kind, sheet=name, evidence=evidence,
@@ -209,13 +227,24 @@ def diff_workbooks(before_path, after_path, *, key_columns=None):
             emit("sheet_deleted", before=name, evidence="sheet_name")
         else:
             old, new = before[name], after[name]
+            if old.state != new.state:
+                emit("sheet_visibility_change", before=old.state, after=new.state,
+                     evidence="worksheet_state")
             pairs = _column_pairs(old.headers, new.headers, emit)
+            for col, target in pairs.items():
+                old_header, new_header = old.headers[col], new.headers[target]
+                if _is_formula(old_header) or _is_formula(new_header):
+                    _compare_cell(old_header, new_header, before_cell=_address(col),
+                                  after_cell=_address(target), evidence="header_position",
+                                  confidence="low", emit=emit)
             alignment = _row_indexes(old, new, pairs, selectors, emit)
             if alignment is not None:
                 _compare_rows(old, new, pairs, alignment, emit)
     return {"changes": changes, "unsupported": [
         "formula_cache", "external_refresh", "formatting", "charts", "pivot_tables",
         "macros", "restore", "formula_reference_equivalence", "chart_sheets",
+        "row_order", "merged_cells", "defined_names", "tables", "sheet_rename_detection",
+        "data_validation", "worksheet_protection", "workbook_settings", "external_links",
     ]}
 
 

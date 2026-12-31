@@ -9,10 +9,18 @@ import sys
 from pathlib import Path
 
 from pptx import Presentation
+from pptx.enum.shapes import MSO_SHAPE_TYPE
 
 
 def _sha8(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:8]
+
+
+def _iter_shapes(shapes):
+    for shape in shapes:
+        yield shape
+        if shape.shape_type == MSO_SHAPE_TYPE.GROUP:
+            yield from _iter_shapes(shape.shapes)
 
 
 def _extract_slide(slide, index: int) -> dict:
@@ -21,7 +29,7 @@ def _extract_slide(slide, index: int) -> dict:
         title = slide.shapes.title.text_frame.text.strip()
     shapes = {}
     tables = {}
-    for sh in slide.shapes:
+    for sh in _iter_shapes(slide.shapes):
         sid = str(sh.shape_id)
         if sh.has_text_frame:
             shapes[sid] = {"name": sh.name, "text": sh.text_frame.text}
@@ -50,6 +58,10 @@ def _load_deck(path: str | Path) -> list[dict]:
 
 
 def diff_presentations(before_path: str | Path, after_path: str | Path) -> dict:
+    """Compare slide content by slide-wide shape ID, including nested groups.
+
+    Group membership itself is not compared.
+    """
     before = _load_deck(before_path)
     after = _load_deck(after_path)
     before_by_id = {s["slide_id"]: s for s in before}
@@ -154,7 +166,7 @@ def diff_presentations(before_path: str | Path, after_path: str | Path) -> dict:
         "format": "pptx",
         "changed": bool(changes),
         "changes": changes,
-        "unsupported": ["animations", "master_layouts", "media_streams"],
+        "unsupported": ["animations", "master_layouts", "media_streams", "group_structure"],
     }
 
 
