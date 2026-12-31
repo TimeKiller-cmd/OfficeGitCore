@@ -1,7 +1,7 @@
 use crate::{
     Error, Result,
     digest::sha,
-    json::{J, parse},
+    json::{J, obj, parse, s},
 };
 use std::{
     fs::{self, OpenOptions},
@@ -85,6 +85,63 @@ pub fn publish(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 pub fn save(path: &Path, value: &J) -> Result<()> {
     replace(path, value.to_string().as_bytes())
+}
+
+fn history_index(doc_id: &str, revisions: Vec<J>) -> J {
+    let revisions = J::Arr(revisions);
+    let digest = sha(revisions.to_string().as_bytes());
+    obj([
+        ("documentId", s(doc_id)),
+        ("digest_sha256", s(digest)),
+        ("revisions", revisions),
+    ])
+}
+
+pub fn init_history(path: &Path, doc_id: &str) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            save_history(path, doc_id, vec![])
+        }
+        Err(error) => Err(error.into()),
+        Ok(_) => Err(Error::integrity("History index already exists")),
+    }
+}
+
+pub fn save_history(path: &Path, doc_id: &str, revisions: Vec<J>) -> Result<()> {
+    save(path, &history_index(doc_id, revisions))
+}
+
+pub fn read_history(path: &Path, doc_id: &str) -> Result<Vec<J>> {
+    let metadata = fs::symlink_metadata(path).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            Error::integrity("History index is missing; restore it from a trusted backup")
+        } else {
+            error.into()
+        }
+    })?;
+    if !metadata.file_type().is_file() {
+        return Err(Error::integrity("History index must be a regular file"));
+    }
+    let index = read_json(path)?;
+    match index {
+        J::Arr(revisions) if !revisions.is_empty() => Ok(revisions),
+        J::Arr(_) => Err(Error::integrity("Unverified empty history index")),
+        J::Obj(mut index) => {
+            let revisions = index
+                .remove("revisions")
+                .ok_or_else(|| Error::integrity("History index has no revisions field"))?;
+            if index.get("documentId").and_then(J::str) != Some(doc_id)
+                || index.get("digest_sha256").and_then(J::str)
+                    != Some(sha(revisions.to_string().as_bytes()).as_str())
+            {
+                return Err(Error::integrity(
+                    "History index identity or checksum mismatch",
+                ));
+            }
+            array(revisions)
+        }
+        _ => Err(Error::integrity("Invalid history index")),
+    }
 }
 
 pub struct Repo {

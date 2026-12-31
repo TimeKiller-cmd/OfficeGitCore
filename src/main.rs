@@ -1,5 +1,5 @@
-mod digest;
 mod diff;
+mod digest;
 mod json;
 mod store;
 
@@ -8,7 +8,7 @@ use json::{J, n, obj, s};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 use store::{Repo, array, field, id, now, read_json, save, token};
 
@@ -112,14 +112,46 @@ impl Args {
             .ok_or_else(|| Error::args(format!("Missing {key}")))
     }
 }
+fn path_error(path: &Path, error: std::io::Error) -> Error {
+    if error.kind() == std::io::ErrorKind::NotFound {
+        Error::args(format!("Path not found: {}", path.display()))
+    } else {
+        error.into()
+    }
+}
 fn canonical(path: &Path) -> Result<PathBuf> {
-    fs::canonicalize(path).map_err(|error| {
-        if error.kind() == std::io::ErrorKind::NotFound {
-            Error::args(format!("Path not found: {}", path.display()))
-        } else {
-            error.into()
+    fs::canonicalize(path).map_err(|error| path_error(path, error))
+}
+fn resolve_document(path: &Path, allow_missing: bool) -> Result<(PathBuf, bool)> {
+    use std::io::ErrorKind::NotFound;
+    match fs::canonicalize(path) {
+        Ok(resolved) => return Ok((resolved, true)),
+        Err(error) if allow_missing && error.kind() == NotFound => {}
+        Err(error) => return Err(path_error(path, error)),
+    }
+    for ancestor in path.ancestors() {
+        match fs::symlink_metadata(ancestor) {
+            Err(error) if error.kind() == NotFound => continue,
+            Err(error) => return Err(error.into()),
+            Ok(_) => {
+                let suffix = path.strip_prefix(ancestor).unwrap();
+                let base = canonical(ancestor)?;
+                if suffix.as_os_str().is_empty()
+                    || !base.is_dir()
+                    || !suffix
+                        .components()
+                        .all(|part| matches!(part, Component::Normal(_)))
+                {
+                    break;
+                }
+                return Ok((base.join(suffix), false));
+            }
         }
-    })
+    }
+    Err(Error::args(format!(
+        "Cannot resolve document path: {}",
+        path.display()
+    )))
 }
 fn utf8(path: &Path) -> Result<&str> {
     path.to_str()
@@ -137,8 +169,12 @@ fn run(args: Args) -> Result<J> {
     if args.command == "init" {
         return Ok(obj([("workspace", s(utf8(&repo.root)?))]));
     }
-    let path = canonical(&repo.root.join(args.file.as_deref().unwrap()))?;
-    if !path.starts_with(&repo.root) || path.starts_with(&repo.dir) || !path.is_file() {
+    let (path, present) = resolve_document(
+        &repo.root.join(args.file.as_deref().unwrap()),
+        matches!(args.command.as_str(), "log" | "export" | "restore"),
+    )?;
+    if !path.starts_with(&repo.root) || path.starts_with(&repo.dir) || (present && !path.is_file())
+    {
         return Err(Error::args(
             "Document must be a regular file inside the workspace and outside .officegit",
         ));
@@ -167,12 +203,17 @@ fn run(args: Args) -> Result<J> {
             return Err(Error::args("Document already registered"));
         }
         let bytes = fs::read(&path)?;
+        let doc_id = id();
         let entry = obj([
-            ("documentId", s(id())),
+            ("documentId", s(&doc_id)),
             ("path", s(path_text)),
             ("digest_sha256", s(sha(&bytes))),
             ("size_bytes", n(bytes.len())),
         ]);
+        store::init_history(
+            &repo.dir.join("revisions").join(format!("{doc_id}.json")),
+            &doc_id,
+        )?;
         registry.push(entry.clone());
         save(&registry_path, &J::Arr(registry))?;
         return Ok(entry);
@@ -185,11 +226,7 @@ fn run(args: Args) -> Result<J> {
     };
     let doc_id = field(document, "documentId")?;
     let history_path = repo.dir.join("revisions").join(format!("{doc_id}.json"));
-    let mut history = if history_path.try_exists()? {
-        array(read_json(&history_path)?)?
-    } else {
-        vec![]
-    };
+    let mut history = store::read_history(&history_path, doc_id)?;
     let mut head = J::Null;
     let mut revisions = BTreeSet::new();
     for revision in &history {
@@ -245,7 +282,7 @@ fn run(args: Args) -> Result<J> {
             ]);
             repo.snapshot(&bytes, &digest)?;
             history.push(revision.clone());
-            save(&history_path, &J::Arr(history))?;
+            store::save_history(&history_path, doc_id, history)?;
             Ok(revision)
         }
         "log" => Ok(obj([
@@ -297,17 +334,22 @@ fn run(args: Args) -> Result<J> {
                     ("digest_sha256", s(digest)),
                 ]));
             }
-            let original = fs::read(&path)?;
-            let expected = sha(&original);
+            let original = present.then(|| fs::read(&path)).transpose()?;
+            let expected = original.as_deref().map(sha);
             let binding = obj([
                 ("documentId", s(doc_id)),
                 ("path", s(path_text)),
-                ("expectedDigest", s(&expected)),
+                ("expectedDigest", expected.as_deref().map_or(J::Null, s)),
                 ("targetDigest", s(digest)),
                 ("rev_id", s(rev)),
                 ("head", head),
             ]);
             if let Some(preview) = args.get("--apply") {
+                let (Some(original), Some(expected)) = (original, expected) else {
+                    return Err(Error::busy(
+                        "Original is missing; export the revision to a new path",
+                    ));
+                };
                 if !token(preview) {
                     return Err(Error::args("Invalid preview ID"));
                 }

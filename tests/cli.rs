@@ -58,6 +58,171 @@ fn value<'a>(object: &'a J, key: &str) -> &'a str {
 }
 
 #[test]
+fn missing_or_corrupt_history_never_starts_a_new_chain() {
+    let ws = Workspace::new();
+    let file = "history.bin";
+    let original = ws.0.join(file);
+    fs::write(&original, b"first").unwrap();
+    ws.call(&["init"], 0);
+    let doc = ws.call(&["add", file], 0);
+    assert_eq!(ws.call(&["log", file], 0).get("head"), Some(&J::Null));
+    let first = ws.call(&["commit", file, "-m", "first"], 0);
+    assert_eq!(first.get("parent"), Some(&J::Null));
+    let second = ws.call(&["commit", file, "-m", "second"], 0);
+    let index =
+        ws.0.join(".officegit/revisions")
+            .join(format!("{}.json", value(&doc, "documentId")));
+    let intact = fs::read(&index).unwrap();
+    let displaced = index.with_extension("backup");
+    fs::rename(&index, &displaced).unwrap();
+    fs::write(&original, b"unsnapshotted change").unwrap();
+    let object_dir = ws.0.join(".officegit/objects");
+    let snapshot_count = fs::read_dir(&object_dir).unwrap().count();
+
+    let reject_history = || {
+        for args in [
+            vec!["log", file],
+            vec!["commit", file, "-m", "must not fork"],
+            vec![
+                "commit",
+                file,
+                "-m",
+                "must not fork",
+                "--expected-head",
+                "null",
+            ],
+        ] {
+            assert_eq!(value(&ws.call(&args, 8), "code"), "INTEGRITY");
+        }
+        assert_eq!(fs::read_dir(&object_dir).unwrap().count(), snapshot_count);
+        assert_eq!(fs::read(&original).unwrap(), b"unsnapshotted change");
+    };
+    reject_history();
+    assert!(!index.exists());
+    for damaged in [b"{".as_slice(), b"[]"] {
+        fs::write(&index, damaged).unwrap();
+        reject_history();
+        assert_eq!(fs::read(&index).unwrap(), damaged);
+    }
+    let J::Obj(mut truncated) = parse(std::str::from_utf8(&intact).unwrap()).unwrap() else {
+        panic!("Expected checksummed history index");
+    };
+    truncated.insert("revisions".into(), J::Arr(vec![first]));
+    let truncated = J::Obj(truncated).to_string();
+    fs::write(&index, &truncated).unwrap();
+    reject_history();
+    assert_eq!(fs::read_to_string(&index).unwrap(), truncated);
+    fs::write(&index, &intact).unwrap();
+    assert_eq!(
+        value(&ws.call(&["log", file], 0), "head"),
+        value(&second, "rev_id")
+    );
+    let third = ws.call(&["commit", file, "-m", "third"], 0);
+    assert_eq!(value(&third, "parent"), value(&second, "rev_id"));
+}
+
+#[test]
+fn legacy_nonempty_index_keeps_its_head_after_commit() {
+    let ws = Workspace::new();
+    let file = "legacy.bin";
+    fs::write(ws.0.join(file), b"legacy fixture").unwrap();
+    ws.call(&["init"], 0);
+    let doc = ws.call(&["add", file], 0);
+    let first = ws.call(&["commit", file, "-m", "first"], 0);
+    let rev = value(&first, "rev_id");
+    let index =
+        ws.0.join(".officegit/revisions")
+            .join(format!("{}.json", value(&doc, "documentId")));
+    fs::write(index, J::Arr(vec![first.clone()]).to_string()).unwrap();
+    assert_eq!(value(&ws.call(&["log", file], 0), "head"), rev);
+    let second = ws.call(&["commit", file, "-m", "second", "--expected-head", rev], 0);
+    assert_eq!(value(&second, "parent"), rev);
+    assert_eq!(
+        ws.call(&["log", file], 0).get("revisions"),
+        Some(&J::Arr(vec![first, second]))
+    );
+}
+
+#[test]
+fn moved_original_keeps_history_export_and_restore_preview() {
+    let ws = Workspace::new();
+    let parked = ws.0.join("moved");
+    let file = "original/实验.bin";
+    let original = ws.0.join(file);
+    fs::create_dir(original.parent().unwrap()).unwrap();
+    fs::write(&original, b"committed bytes").unwrap();
+    ws.call(&["init"], 0);
+    let doc = ws.call(&["add", file], 0);
+    let first = ws.call(&["commit", file, "-m", "first"], 0);
+    let rev = value(&first, "rev_id");
+    fs::write(&original, b"newer bytes").unwrap();
+    fs::rename(original.parent().unwrap(), &parked).unwrap();
+
+    let log = ws.call(&["log", file], 0);
+    assert_eq!(value(&log, "documentId"), value(&doc, "documentId"));
+    assert_eq!(value(&log, "head"), rev);
+    let export = ["export", file, "--rev", rev, "--out", "export.bin"];
+    let lock = ws.0.join(".officegit/write.lock");
+    fs::write(&lock, b"synthetic lock").unwrap();
+    assert_eq!(value(&ws.call(&export, 5), "code"), "UNSAFE");
+    assert!(!ws.0.join("export.bin").exists());
+    fs::remove_file(lock).unwrap();
+    ws.call(&export, 0);
+    ws.call(&export, 5);
+    ws.call(
+        &[
+            "export",
+            file,
+            "--rev",
+            rev,
+            "--out",
+            ".officegit/unused.bin",
+        ],
+        2,
+    );
+    ws.call(
+        &[
+            "export",
+            "moved/实验.bin",
+            "--rev",
+            rev,
+            "--out",
+            "unbound.bin",
+        ],
+        2,
+    );
+    assert_eq!(
+        fs::read(ws.0.join("export.bin")).unwrap(),
+        b"committed bytes"
+    );
+
+    let preview = ws.call(&["restore", file, "--rev", rev], 0);
+    let binding = preview.get("binding").unwrap();
+    assert_eq!(value(binding, "documentId"), value(&doc, "documentId"));
+    assert_eq!(binding.get("expectedDigest"), Some(&J::Null));
+    assert_eq!(
+        value(binding, "targetDigest"),
+        value(&first, "digest_sha256")
+    );
+    let apply = [
+        "restore",
+        file,
+        "--rev",
+        rev,
+        "--apply",
+        value(&preview, "previewId"),
+        "--assume-closed",
+    ];
+    assert_eq!(value(&ws.call(&apply, 5), "code"), "UNSAFE");
+    assert!(!original.exists());
+    fs::create_dir(original.parent().unwrap()).unwrap();
+    fs::write(&original, b"replacement at old path").unwrap();
+    assert_eq!(value(&ws.call(&apply, 5), "code"), "UNSAFE");
+    assert_eq!(fs::read(&original).unwrap(), b"replacement at old path");
+    assert_eq!(fs::read(parked.join("实验.bin")).unwrap(), b"newer bytes");
+}
+
+#[test]
 fn lifecycle_and_refusal_paths() {
     let ws = Workspace::new();
     let file = "实验.xlsx";
