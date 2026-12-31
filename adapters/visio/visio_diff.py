@@ -64,6 +64,10 @@ def _glue_state(state):
     return {key: value for key, value in (state or {}).items() if key.endswith("_glue")}
 
 
+def _free_geometry(state):
+    return {key: value for key, value in (state or {}).items() if key.endswith("_position")}
+
+
 def _load_vsdx(path: str | Path) -> dict[str, dict]:
     pages: dict[str, dict] = {}
     with ZipFile(path, "r") as zf:
@@ -186,6 +190,17 @@ def diff_visio(before_path: str | Path, after_path: str | Path) -> dict:
                     "after": a_conn,
                     "confidence": "high",
                     "evidence": "connector_endpoints",
+                })
+            if (b_conn is not None and a_conn is not None
+                    and _free_geometry(b_conn) != _free_geometry(a_conn)):
+                changes.append({
+                    "type": "connector_geometry_change",
+                    "page": page_name,
+                    "connector_id": cid,
+                    "before": _free_geometry(b_conn),
+                    "after": _free_geometry(a_conn),
+                    "confidence": "high",
+                    "evidence": "free_endpoint_cells",
                 })
 
     return {

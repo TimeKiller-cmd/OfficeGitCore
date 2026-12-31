@@ -1,6 +1,6 @@
 #[path = "../src/json.rs"]
 mod json;
-use json::{J, parse};
+use json::{J, obj, parse, s};
 use std::{
     fs,
     path::PathBuf,
@@ -563,6 +563,164 @@ fn json_and_version() {
         String::from_utf8(result.stdout).unwrap().trim(),
         concat!("officegit ", env!("CARGO_PKG_VERSION"))
     );
+}
+
+#[test]
+fn semantic_diff_preserves_group_connector_and_unsupported_contracts() {
+    let ws = Workspace::new();
+    let python = std::env::var_os("OFFICEGIT_PYTHON").unwrap_or_else(|| "python".into());
+    let fixtures = r#"
+import sys
+from pathlib import Path
+from pptx import Presentation
+from pptx.util import Inches
+from zipfile import ZipFile, ZIP_DEFLATED
+
+root = Path(sys.argv[1])
+def presentation(path, text):
+    deck = Presentation()
+    slide = deck.slides.add_slide(deck.slide_layouts[6])
+    outer = slide.shapes.add_group_shape()
+    inner = outer.shapes.add_group_shape()
+    shape = inner.shapes.add_textbox(Inches(1), Inches(1), Inches(2), Inches(1))
+    shape.text = text
+    deck.save(path)
+    return slide.slide_id, outer.shape_id, inner.shape_id, shape.shape_id, outer.name, inner.name
+
+ppt_ids = presentation(root / "ppt-before.pptx", "OLD")
+presentation(root / "ppt-after.pptx", "NEW")
+ns = "http://schemas.microsoft.com/office/visio/2012/main"
+rel_ns = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+pkg_ns = "http://schemas.openxmlformats.org/package/2006/relationships"
+def diagram(path, port, part, begin_y, end_y, ordinary):
+    pages = f'<Pages xmlns="{ns}" xmlns:r="{rel_ns}"><Page ID="0" Name="Main"><Rel r:id="rId1"/></Page></Pages>'
+    rels = f'<Relationships xmlns="{pkg_ns}"><Relationship Id="rId1" Type="http://schemas.microsoft.com/visio/2010/relationships/page" Target="page1.xml"/></Relationships>'
+    line = '' if ordinary == "absent" else f'<Shape ID="90" Name="Line"><Cell N="BeginX" V="2"/><Cell N="BeginY" V="{begin_y}"/><Cell N="EndX" V="8"/><Cell N="EndY" V="{end_y}"/><Cell N="OneD" V="1"/><Cell N="Type" V="Line"/></Shape>'
+    glue = '' if ordinary or not port else f'<Connect FromSheet="90" FromCell="EndX" ToSheet="32" ToCell="{port}" ToPart="{part}"/>'
+    page = f'<PageContents xmlns="{ns}"><Shapes><Shape ID="31" Name="NodeA"/><Shape ID="32" Name="NodeB"/>{line}</Shapes><Connects>{glue}</Connects></PageContents>'
+    with ZipFile(path, "w", ZIP_DEFLATED) as package:
+        package.writestr("visio/pages/pages.xml", pages)
+        package.writestr("visio/pages/_rels/pages.xml.rels", rels)
+        package.writestr("visio/pages/page1.xml", page)
+
+diagram(root / "visio-before.vsdx", "Connections.X1", "100", "4", "6", False)
+diagram(root / "visio-after.vsdx", "Connections.X2", "101", "5", "7", False)
+diagram(root / "line-before.vsdx", None, None, "4", "6", "absent")
+diagram(root / "line-after.vsdx", None, None, "4", "6", True)
+print("|".join(map(str, ppt_ids)))
+"#;
+    let generated = Command::new(&python)
+        .args(["-B", "-c", fixtures])
+        .arg(&ws.0)
+        .output()
+        .unwrap();
+    assert!(
+        generated.status.success(),
+        "fixture generation failed: {}",
+        String::from_utf8_lossy(&generated.stderr)
+    );
+    let generated_ids = String::from_utf8(generated.stdout).unwrap();
+    let ids: Vec<&str> = generated_ids.trim().split('|').collect();
+    assert_eq!(ids.len(), 6);
+    ws.call(&["init"], 0);
+
+    let compare = |file: &str, before_name: &str, after_name: &str| {
+        fs::copy(ws.0.join(before_name), ws.0.join(file)).unwrap();
+        ws.call(&["add", file], 0);
+        let first = ws.call(&["commit", file, "-m", "before"], 0);
+        let first_id = value(&first, "rev_id").to_owned();
+        fs::copy(ws.0.join(after_name), ws.0.join(file)).unwrap();
+        let second = ws.call(
+            &["commit", file, "-m", "after", "--expected-head", &first_id],
+            0,
+        );
+        let second_id = value(&second, "rev_id").to_owned();
+        ws.call(&["diff", file, "--from", &first_id, "--to", &second_id], 0)
+    };
+    let ppt = compare("deck.pptx", "ppt-before.pptx", "ppt-after.pptx");
+    assert_eq!(ppt.get("format").and_then(J::str), Some("pptx"));
+    let ppt_changes = match ppt.get("changes") {
+        Some(J::Arr(changes)) => changes,
+        other => panic!("missing PPT changes: {other:?}"),
+    };
+    let text_change = ppt_changes
+        .iter()
+        .find(|change| change.get("type").and_then(J::str) == Some("text_change"))
+        .unwrap();
+    assert_eq!(text_change.get("slide_id").and_then(J::uint), ids[0].parse().ok());
+    assert_eq!(text_change.get("shape_id").and_then(J::str), Some(ids[3]));
+    assert_eq!(text_change.get("before").and_then(J::str), Some("OLD"));
+    assert_eq!(text_change.get("after").and_then(J::str), Some("NEW"));
+    let group_path = match text_change.get("group_path") {
+        Some(J::Arr(path)) => path,
+        other => panic!("missing PPT group_path: {other:?}"),
+    };
+    assert_eq!(group_path.len(), 2);
+    assert_eq!(group_path[0].get("shape_id").and_then(J::str), Some(ids[1]));
+    assert_eq!(group_path[0].get("shape_name").and_then(J::str), Some(ids[4]));
+    assert_eq!(group_path[1].get("shape_id").and_then(J::str), Some(ids[2]));
+    assert_eq!(group_path[1].get("shape_name").and_then(J::str), Some(ids[5]));
+    let ppt_unsupported = match ppt.get("unsupported") {
+        Some(J::Arr(items)) => items,
+        other => panic!("missing PPT unsupported: {other:?}"),
+    };
+    assert!(ppt_unsupported.iter().any(|item| item.str() == Some("group_structure")));
+
+    let visio = compare("diagram.vsdx", "visio-before.vsdx", "visio-after.vsdx");
+    assert_eq!(visio.get("format").and_then(J::str), Some("vsdx"));
+    let visio_changes = match visio.get("changes") {
+        Some(J::Arr(changes)) => changes,
+        other => panic!("missing Visio changes: {other:?}"),
+    };
+    let topology = visio_changes
+        .iter()
+        .find(|change| change.get("type").and_then(J::str) == Some("topology_change"))
+        .unwrap();
+    assert_eq!(topology.get("connector_id").and_then(J::str), Some("90"));
+    assert_eq!(topology.get("before").unwrap().get("end").and_then(J::str), Some("32"));
+    assert_eq!(topology.get("after").unwrap().get("end").and_then(J::str), Some("32"));
+    assert_eq!(
+        topology.get("before").unwrap().get("end_glue").unwrap(),
+        &J::Arr(vec![obj([
+            ("to_sheet", s("32")),
+            ("to_cell", s("Connections.X1")),
+            ("to_part", s("100")),
+        ])])
+    );
+    assert_eq!(
+        topology.get("after").unwrap().get("end_glue").unwrap(),
+        &J::Arr(vec![obj([
+            ("to_sheet", s("32")),
+            ("to_cell", s("Connections.X2")),
+            ("to_part", s("101")),
+        ])])
+    );
+    let geometry = visio_changes
+        .iter()
+        .find(|change| change.get("type").and_then(J::str) == Some("connector_geometry_change"))
+        .unwrap();
+    assert_eq!(geometry.get("connector_id").and_then(J::str), Some("90"));
+    assert_eq!(
+        geometry.get("before").unwrap().get("begin_position").unwrap().get("y").and_then(J::str),
+        Some("4")
+    );
+    assert_eq!(
+        geometry.get("after").unwrap().get("begin_position").unwrap().get("y").and_then(J::str),
+        Some("5")
+    );
+    let visio_unsupported = match visio.get("unsupported") {
+        Some(J::Arr(items)) => items,
+        other => panic!("missing Visio unsupported: {other:?}"),
+    };
+    assert!(visio_unsupported.iter().any(|item| item.str() == Some("connector_routing")));
+
+    let line = compare("ordinary.vsdx", "line-before.vsdx", "line-after.vsdx");
+    let line_changes = match line.get("changes") {
+        Some(J::Arr(changes)) => changes,
+        other => panic!("missing ordinary line changes: {other:?}"),
+    };
+    assert_eq!(line_changes.len(), 1);
+    assert_eq!(line_changes[0].get("type").and_then(J::str), Some("shape_added"));
 }
 
 #[cfg(windows)]

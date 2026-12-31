@@ -129,14 +129,18 @@ class VisioAdapterTest(unittest.TestCase):
         self.assertEqual(visio_diff.diff_visio(before, after)["changes"], [])
 
         _write_vsdx(after, glue_begin=False, glue_end=False)
-        change, = visio_diff.diff_visio(before, after)["changes"]
+        change, = (item for item in visio_diff.diff_visio(before, after)["changes"]
+                   if item["type"] == "topology_change")
         self.assertEqual(change["type"], "topology_change")
         self.assertEqual((change["before"]["begin"], change["before"]["end"]), ("1", "2"))
         self.assertEqual((change["after"]["begin"], change["after"]["end"]), (None, None))
 
         _write_vsdx(before, glue_end=False)
         _write_vsdx(after, glue_end=False, end_x="8.0")
-        self.assertEqual(visio_diff.diff_visio(before, after)["changes"], [])
+        geometry, = visio_diff.diff_visio(before, after)["changes"]
+        self.assertEqual(geometry["type"], "connector_geometry_change")
+        self.assertEqual(geometry["before"]["end_position"], {"x": "5.0", "y": "3.0"})
+        self.assertEqual(geometry["after"]["end_position"], {"x": "8.0", "y": "3.0"})
 
     def test_free_endpoint_geometry_never_changes_topology(self):
         before = self.root / "before.vsdx"
@@ -152,7 +156,12 @@ class VisioAdapterTest(unittest.TestCase):
             with self.subTest(proven_connector_end=changes):
                 _write_vsdx(after, glue_begin=True, glue_end=False,
                             end_x=changes[0], end_y=changes[1])
-                self.assertEqual(visio_diff.diff_visio(before, after)["changes"], [])
+                change, = visio_diff.diff_visio(before, after)["changes"]
+                self.assertEqual(change["type"], "connector_geometry_change")
+                self.assertEqual(change["connector_id"], "10")
+                self.assertEqual(change["before"], {"end_position": {"x": "5.0", "y": "3.0"}})
+                self.assertEqual(change["after"], {
+                    "end_position": {"x": changes[0], "y": changes[1]}})
 
     def test_unproven_ordinary_line_is_only_a_shape_not_a_connector(self):
         before = self.root / "before.vsdx"
@@ -174,7 +183,8 @@ class VisioAdapterTest(unittest.TestCase):
         self.assertEqual(change["after"]["end_glue"],
                          [{"to_sheet": "2", "to_cell": "Connections.X2", "to_part": "101"}])
         _write_vsdx(after, glue_begin=False, glue_end=False, end_x="9.0")
-        detached, = visio_diff.diff_visio(before, after)["changes"]
+        detached, = (item for item in visio_diff.diff_visio(before, after)["changes"]
+                     if item["type"] == "topology_change")
         self.assertEqual(detached["before"]["begin"], "1")
         self.assertIsNone(detached["after"]["begin"])
         self.assertEqual(detached["after"]["end_position"], {"x": "9.0", "y": "3.0"})
