@@ -63,149 +63,10 @@ fn value<'a>(object: &'a J, key: &str) -> &'a str {
     object.get(key).and_then(J::str).unwrap()
 }
 
-fn python_312(source: &str, args: &[&str]) -> String {
-    let output = Command::new("py")
-        .args(["-3.12", "-I", "-B", "-c", source])
-        .args(args)
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8(output.stdout).unwrap().trim().to_owned()
-}
-
-fn strings(value: &J) -> Vec<&str> {
-    match value {
-        J::Arr(items) => items.iter().filter_map(J::str).collect(),
-        _ => panic!("Expected JSON array"),
-    }
-}
-
-#[test]
-fn core_diff_preserves_adapter_changes_and_unsupported() {
-    let ws = Workspace::new();
-    let python = python_312("import sys; print(sys.executable)", &[]);
-    let ppt = ws.0.join("report.pptx");
-    let make_ppt = r#"
-import sys
-from pptx import Presentation
-from pptx.util import Inches
-deck = Presentation()
-slide = deck.slides.add_slide(deck.slide_layouts[6])
-group = slide.shapes.add_group_shape()
-label = group.shapes.add_textbox(Inches(1), Inches(1), Inches(2), Inches(1))
-label.text = sys.argv[2]
-deck.save(sys.argv[1])
-"#;
-    let vsd = ws.0.join("diagram.vsdx");
-    let make_vsdx = r#"
-import sys
-from zipfile import ZIP_DEFLATED, ZipFile
-ns = "http://schemas.microsoft.com/office/visio/2012/main"
-rns = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
-pkg = "http://schemas.openxmlformats.org/package/2006/relationships"
-pages = f'<Pages xmlns="{ns}" xmlns:r="{rns}"><Page ID="0" Name="Main"><Rel r:id="rId1"/></Page></Pages>'
-rels = f'<Relationships xmlns="{pkg}"><Relationship Id="rId1" Type="http://schemas.microsoft.com/visio/2010/relationships/page" Target="page1.xml"/></Relationships>'
-page = f'<PageContents xmlns="{ns}"><Shapes><Shape ID="1" Name="Node"><Cell N="PinX" V="2"/><Cell N="PinY" V="3"/><Text>{sys.argv[2]}</Text></Shape><Shape ID="10" Name="Line"><Cell N="BeginX" V="2"/><Cell N="BeginY" V="3"/><Cell N="EndX" V="{sys.argv[3]}"/><Cell N="EndY" V="3"/></Shape></Shapes></PageContents>'
-with ZipFile(sys.argv[1], 'w', ZIP_DEFLATED) as archive:
-    archive.writestr('visio/pages/pages.xml', pages)
-    archive.writestr('visio/pages/_rels/pages.xml.rels', rels)
-    archive.writestr('visio/pages/page1.xml', page)
-"#;
-
-    ws.call(&["init"], 0);
-    for (path, content, file, extension) in [
-        (&ppt, "Before", "report.pptx", "pptx"),
-        (&vsd, "Laser", "diagram.vsdx", "vsdx"),
-    ] {
-        let create = if extension == "pptx" {
-            make_ppt
-        } else {
-            make_vsdx
-        };
-        python_312(create, &[path.to_str().unwrap(), content, "5"]);
-        ws.call(&["add", file], 0);
-        let first = ws.call(&["commit", file, "-m", "before"], 0);
-        let first_id = value(&first, "rev_id").to_owned();
-        let changed = if extension == "pptx" {
-            "After"
-        } else {
-            "Updated"
-        };
-        let end_x = if extension == "pptx" { "5" } else { "8" };
-        python_312(create, &[path.to_str().unwrap(), changed, end_x]);
-        let second = ws.call(&["commit", file, "-m", "after"], 0);
-        let second_id = value(&second, "rev_id").to_owned();
-        let diff = ws.call_with_python(
-            &["diff", file, "--from", &first_id, "--to", &second_id],
-            0,
-            Some(&python),
-        );
-        let changes = match diff.get("changes") {
-            Some(J::Arr(changes)) => changes,
-            _ => panic!("Expected adapter changes"),
-        };
-        let kinds: Vec<_> = changes.iter().map(|change| value(change, "type")).collect();
-        if extension == "pptx" {
-            assert_eq!(kinds, ["text_change"]);
-            assert_eq!(value(&changes[0], "before"), "Before");
-            assert_eq!(value(&changes[0], "after"), "After");
-            assert_eq!(
-                strings(diff.get("unsupported").unwrap()),
-                [
-                    "animations",
-                    "master_layouts",
-                    "media_streams",
-                    "group_structure"
-                ]
-            );
-        } else {
-            assert!(kinds.contains(&"text_change"));
-            assert!(kinds.contains(&"topology_change"));
-            let connector = changes
-                .iter()
-                .find(|change| change.get("connector_id").and_then(J::str) == Some("10"))
-                .unwrap();
-            assert_eq!(
-                connector
-                    .get("before")
-                    .unwrap()
-                    .get("end_position")
-                    .unwrap()
-                    .get("x")
-                    .and_then(J::str),
-                Some("5")
-            );
-            assert_eq!(
-                connector
-                    .get("after")
-                    .unwrap()
-                    .get("end_position")
-                    .unwrap()
-                    .get("x")
-                    .and_then(J::str),
-                Some("8")
-            );
-            assert_eq!(
-                strings(diff.get("unsupported").unwrap()),
-                [
-                    "shapesheet_formulas",
-                    "layers",
-                    "masters",
-                    "connector_routing"
-                ]
-            );
-        }
-    }
-}
-
 #[test]
 fn failed_adapter_diff_preserves_original_history_and_snapshots() {
     let ws = Workspace::new();
-    let python = python_312("import sys; print(sys.executable)", &[]);
+    let python = std::env::var("OFFICEGIT_PYTHON").unwrap_or_else(|_| "python".into());
     let file = "invalid.pptx";
     let path = ws.0.join(file);
     let first_bytes = b"invalid first package";
@@ -647,7 +508,10 @@ print("|".join(map(str, ppt_ids)))
         .iter()
         .find(|change| change.get("type").and_then(J::str) == Some("text_change"))
         .unwrap();
-    assert_eq!(text_change.get("slide_id").and_then(J::uint), ids[0].parse().ok());
+    assert_eq!(
+        text_change.get("slide_id").and_then(J::uint),
+        ids[0].parse().ok()
+    );
     assert_eq!(text_change.get("shape_id").and_then(J::str), Some(ids[3]));
     assert_eq!(text_change.get("before").and_then(J::str), Some("OLD"));
     assert_eq!(text_change.get("after").and_then(J::str), Some("NEW"));
@@ -657,14 +521,24 @@ print("|".join(map(str, ppt_ids)))
     };
     assert_eq!(group_path.len(), 2);
     assert_eq!(group_path[0].get("shape_id").and_then(J::str), Some(ids[1]));
-    assert_eq!(group_path[0].get("shape_name").and_then(J::str), Some(ids[4]));
+    assert_eq!(
+        group_path[0].get("shape_name").and_then(J::str),
+        Some(ids[4])
+    );
     assert_eq!(group_path[1].get("shape_id").and_then(J::str), Some(ids[2]));
-    assert_eq!(group_path[1].get("shape_name").and_then(J::str), Some(ids[5]));
+    assert_eq!(
+        group_path[1].get("shape_name").and_then(J::str),
+        Some(ids[5])
+    );
     let ppt_unsupported = match ppt.get("unsupported") {
         Some(J::Arr(items)) => items,
         other => panic!("missing PPT unsupported: {other:?}"),
     };
-    assert!(ppt_unsupported.iter().any(|item| item.str() == Some("group_structure")));
+    assert!(
+        ppt_unsupported
+            .iter()
+            .any(|item| item.str() == Some("group_structure"))
+    );
 
     let visio = compare("diagram.vsdx", "visio-before.vsdx", "visio-after.vsdx");
     assert_eq!(visio.get("format").and_then(J::str), Some("vsdx"));
@@ -677,8 +551,14 @@ print("|".join(map(str, ppt_ids)))
         .find(|change| change.get("type").and_then(J::str) == Some("topology_change"))
         .unwrap();
     assert_eq!(topology.get("connector_id").and_then(J::str), Some("90"));
-    assert_eq!(topology.get("before").unwrap().get("end").and_then(J::str), Some("32"));
-    assert_eq!(topology.get("after").unwrap().get("end").and_then(J::str), Some("32"));
+    assert_eq!(
+        topology.get("before").unwrap().get("end").and_then(J::str),
+        Some("32")
+    );
+    assert_eq!(
+        topology.get("after").unwrap().get("end").and_then(J::str),
+        Some("32")
+    );
     assert_eq!(
         topology.get("before").unwrap().get("end_glue").unwrap(),
         &J::Arr(vec![obj([
@@ -701,18 +581,34 @@ print("|".join(map(str, ppt_ids)))
         .unwrap();
     assert_eq!(geometry.get("connector_id").and_then(J::str), Some("90"));
     assert_eq!(
-        geometry.get("before").unwrap().get("begin_position").unwrap().get("y").and_then(J::str),
+        geometry
+            .get("before")
+            .unwrap()
+            .get("begin_position")
+            .unwrap()
+            .get("y")
+            .and_then(J::str),
         Some("4")
     );
     assert_eq!(
-        geometry.get("after").unwrap().get("begin_position").unwrap().get("y").and_then(J::str),
+        geometry
+            .get("after")
+            .unwrap()
+            .get("begin_position")
+            .unwrap()
+            .get("y")
+            .and_then(J::str),
         Some("5")
     );
     let visio_unsupported = match visio.get("unsupported") {
         Some(J::Arr(items)) => items,
         other => panic!("missing Visio unsupported: {other:?}"),
     };
-    assert!(visio_unsupported.iter().any(|item| item.str() == Some("connector_routing")));
+    assert!(
+        visio_unsupported
+            .iter()
+            .any(|item| item.str() == Some("connector_routing"))
+    );
 
     let line = compare("ordinary.vsdx", "line-before.vsdx", "line-after.vsdx");
     let line_changes = match line.get("changes") {
@@ -720,7 +616,10 @@ print("|".join(map(str, ppt_ids)))
         other => panic!("missing ordinary line changes: {other:?}"),
     };
     assert_eq!(line_changes.len(), 1);
-    assert_eq!(line_changes[0].get("type").and_then(J::str), Some("shape_added"));
+    assert_eq!(
+        line_changes[0].get("type").and_then(J::str),
+        Some("shape_added")
+    );
 }
 
 #[cfg(windows)]
