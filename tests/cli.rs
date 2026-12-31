@@ -206,7 +206,7 @@ fn json_and_version() {
     assert!(result.status.success());
     assert_eq!(
         String::from_utf8(result.stdout).unwrap().trim(),
-        "officegit 0.1.0"
+        concat!("officegit ", env!("CARGO_PKG_VERSION"))
     );
 }
 

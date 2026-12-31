@@ -1,4 +1,5 @@
 mod digest;
+mod diff;
 mod json;
 mod store;
 
@@ -50,6 +51,7 @@ impl Args {
         let allowed: &[&str] = match command.as_str() {
             "init" | "add" | "status" | "log" => &[],
             "commit" => &["-m", "--expected-head", "--author"],
+            "diff" => &["--from", "--to"],
             "export" => &["--rev", "--out"],
             "restore" => &["--rev", "--apply"],
             _ => return Err(Error::args("Unknown command")),
@@ -84,6 +86,10 @@ impl Args {
             }
             "commit" => {
                 result.require("-m")?;
+            }
+            "diff" => {
+                result.require("--from")?;
+                result.require("--to")?;
             }
             "restore" | "export" => {
                 result.require("--rev")?;
@@ -247,6 +253,14 @@ fn run(args: Args) -> Result<J> {
             ("head", head),
             ("revisions", J::Arr(history)),
         ])),
+        "diff" => diff::compare(
+            &repo,
+            &path,
+            doc_id,
+            &history,
+            args.require("--from")?,
+            args.require("--to")?,
+        ),
         "export" | "restore" => {
             let rev = args.require("--rev")?;
             let revision = history

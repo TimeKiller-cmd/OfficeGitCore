@@ -1,11 +1,18 @@
-# OfficeGitCore v0.1.0
+# OfficeGitCore v0.2.0
 
-离线、零第三方依赖的单文档版本管理。文档只按原始字节处理，不解析 Office 文件、不执行宏。
+离线的单文档版本管理。Rust 核心无第三方依赖；语义比较使用 Python 适配器，不启动 Office、不执行宏。
 
 ## 构建和验证
 
+语义比较及其集成测试需要 Python 3.11+ 和 `openpyxl`、`python-pptx`、`lxml`。默认使用 PATH 中的 `python`；可用环境变量 `OFFICEGIT_PYTHON` 指定解释器（不含命令行参数）。下例假设 PATH 中的 Python 已安装依赖。
+
 ```powershell
-cargo test --locked --offline --target-dir target
+cargo test --offline
+foreach ($adapter in 'excel', 'ppt', 'visio') {
+    Push-Location "adapters/$adapter"
+    try { python -B -W error -m unittest discover -s tests }
+    finally { Pop-Location }
+}
 cargo build --locked --offline --target-dir target
 .\target\debug\officegit.exe --version
 ```
@@ -19,3 +26,21 @@ cargo build --locked --offline --target-dir target
 - 恢复回读失败时保留原件快照，避免自动回滚覆盖其他程序的修改。备份位于 `.officegit/objects/<backupDigest>`。
 - CLI 无法判断 Office 内存状态，`status` 始终报告 `unknown`，用户必须先关闭宿主。Windows 恢复时检查写句柄冲突，但不能保证排除其他程序并发重命名。
 - 仓库锁用于协调同一仓库的 CLI 进程。异常退出可能留下锁；不要在仍有进程访问仓库时手动移除。仓库目录须由可信本地用户管理；本版没有崩溃事务自动回放。
+
+## 比较已提交版本
+
+```text
+officegit log report.pptx --json
+officegit diff report.pptx --from <rev1> --to <rev2> --json
+```
+
+从同一已登记文档的历史中选择两个 `rev_id`。此版本要求工作区中的文档路径仍存在，但不比较未提交的文件内容。可加 `--workspace <dir>`。命令校验对象摘要和大小，将 Office 快照复制到临时文件交给适配器，正常返回或报错时清理临时文件。
+
+- Excel（`.xlsx`）：工作表、行、列、单元格值与公式；不计算公式。
+- PowerPoint（`.pptx`）：幻灯片顺序、增删页、形状文字、表格及演讲者备注。
+- Visio（`.vsdx`）：形状位置、文字及连接端点。
+- 其他格式：比较快照字节，并报告变化前后的 SHA-256 和大小；不调用 Python。
+
+`--json` 返回 v1 信封：成功时 `data` 包含版本标识、格式、`changes` 和 `unsupported`；未传该选项时直接输出数据对象。适配器失败会报错，不会悄悄回退。语义比较只覆盖各自支持的对象；空变化列表不等于文件字节相同。
+
+本项目采用 MIT 许可，见 [LICENSE](LICENSE)。

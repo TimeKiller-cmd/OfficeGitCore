@@ -1,0 +1,86 @@
+"""Unit tests for the OfficeGit PowerPoint semantic diff adapter."""
+
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+from pptx import Presentation
+from pptx.util import Inches
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import ppt_diff  # noqa: E402
+
+
+class PptAdapterTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+
+    def _make_deck(self, path: Path) -> Presentation:
+        prs = Presentation()
+        s1 = prs.slides.add_slide(prs.slide_layouts[1])
+        s1.shapes.title.text = "Slide One"
+        s1.placeholders[1].text = "Body 1"
+        s1.notes_slide.notes_text_frame.text = "Note 1"
+        s2 = prs.slides.add_slide(prs.slide_layouts[1])
+        s2.shapes.title.text = "Slide Two"
+        s2.placeholders[1].text = "Body 2"
+        tbl = s2.shapes.add_table(2, 2, Inches(1), Inches(3), Inches(4), Inches(1.5)).table
+        tbl.cell(0, 0).text = "Param"
+        tbl.cell(0, 1).text = "Val"
+        tbl.cell(1, 0).text = "Gain"
+        tbl.cell(1, 1).text = "10"
+        prs.save(path)
+        return prs
+
+    def test_slide_reorder_text_notes_and_table_diff(self):
+        before = self.root / "before.pptx"
+        after = self.root / "after.pptx"
+        self._make_deck(before)
+
+        prs = Presentation(before)
+        # Reorder slide 2 before slide 1 via sldIdLst
+        sld_ids = prs.slides._sldIdLst
+        sld_ids.insert(0, sld_ids[1])
+        # Edit text, notes, and table cell
+        prs.slides[0].shapes.tables if False else None
+        for sh in prs.slides[0].shapes:
+            if sh.has_table:
+                sh.table.cell(1, 1).text = "20"
+        prs.slides[1].placeholders[1].text = "Body 1 updated"
+        prs.slides[1].notes_slide.notes_text_frame.text = "Note 1 updated"
+        prs.save(after)
+
+        before_bytes = before.read_bytes()
+        after_bytes = after.read_bytes()
+        res = ppt_diff.diff_presentations(before, after)
+        kinds = {c["type"] for c in res["changes"]}
+        self.assertTrue(res["changed"])
+        self.assertIn("slide_moved", kinds)
+        self.assertIn("text_change", kinds)
+        self.assertIn("notes_change", kinds)
+        self.assertIn("table_change", kinds)
+        self.assertEqual(before.read_bytes(), before_bytes)
+        self.assertEqual(after.read_bytes(), after_bytes)
+
+    def test_cli_json_output(self):
+        before = self.root / "a.pptx"
+        after = self.root / "b.pptx"
+        self._make_deck(before)
+        self._make_deck(after)
+        proc = subprocess.run(
+            [sys.executable, "-B", str(Path(ppt_diff.__file__)), str(before), str(after), "--json"],
+            capture_output=True, text=True, check=True,
+        )
+        payload = json.loads(proc.stdout)
+        self.assertEqual(payload["format"], "pptx")
+        self.assertIsInstance(payload["changes"], list)
+        self.assertIsInstance(payload["unsupported"], list)
+
+
+if __name__ == "__main__":
+    unittest.main()
