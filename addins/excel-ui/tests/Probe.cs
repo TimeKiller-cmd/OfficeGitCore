@@ -171,6 +171,9 @@ public static class Probe
     private sealed class FakeCoreCall
     {
         public string[] Args { get; set; }
+        public string Stdout { get; set; }
+        public string Stderr { get; set; }
+        public int ExitCode { get; set; }
     }
 
     [DllImport("ole32.dll")]
@@ -205,6 +208,7 @@ public static class Probe
         IntPtr[] handles, out uint signaledIndex);
 
     private static string coreLogPath;
+    private static string bridgeLogPath;
     private static readonly JavaScriptSerializer Serializer = new JavaScriptSerializer();
     private static void TracePia(string entry)
     {
@@ -631,6 +635,24 @@ public static class Probe
         return calls;
     }
 
+    private static List<FakeCoreCall> ReadBridgeCalls()
+    {
+        var calls = new List<FakeCoreCall>();
+        if (!File.Exists(bridgeLogPath)) return calls;
+        foreach (string line in File.ReadAllLines(bridgeLogPath))
+            calls.Add(Serializer.Deserialize<FakeCoreCall>(line));
+        return calls;
+    }
+
+    private static List<FakeCoreCall> ReadCoreCallsFrom(string path)
+    {
+        var calls = new List<FakeCoreCall>();
+        if (!File.Exists(path)) return calls;
+        foreach (string line in File.ReadAllLines(path))
+            calls.Add(Serializer.Deserialize<FakeCoreCall>(line));
+        return calls;
+    }
+
     private static List<FakeCoreCall> WaitForCoreCalls(int count)
     {
         var limit = DateTime.UtcNow.AddSeconds(20);
@@ -644,6 +666,21 @@ public static class Probe
         }
         while (DateTime.UtcNow < limit);
         throw new TimeoutException(string.Format("Fake Core received {0} calls; expected at least {1}.", calls.Count, count));
+    }
+
+    private static List<FakeCoreCall> WaitForBridgeCalls(int count)
+    {
+        var limit = DateTime.UtcNow.AddSeconds(20);
+        List<FakeCoreCall> calls;
+        do
+        {
+            calls = ReadBridgeCalls();
+            if (calls.Count >= count) return calls;
+            System.Windows.Forms.Application.DoEvents();
+            Thread.Sleep(25);
+        }
+        while (DateTime.UtcNow < limit);
+        throw new TimeoutException(string.Format("OfficeGitBridge captured {0} child results; expected at least {1}.", calls.Count, count));
     }
 
     private static void WaitForPaneIdle(object pane)
@@ -665,6 +702,27 @@ public static class Probe
         Require(call.Args.Contains("--workspace") && call.Args.Contains(Path.GetDirectoryName(path)),
             "Fake Core workspace identity: " + string.Join(" ", call.Args));
         Require(call.Args.Contains("--json"), "Fake Core JSON mode");
+        Require(call.ExitCode == 0 && string.IsNullOrEmpty(call.Stderr),
+            "Fake Core exit/stderr: exit=" + call.ExitCode + " stderr=" + call.Stderr);
+        Dictionary<string, object> envelope;
+        try { envelope = Serializer.DeserializeObject(call.Stdout) as Dictionary<string, object>; }
+        catch (ArgumentException error)
+        {
+            throw new InvalidDataException("Captured fake Core stdout was not valid JSON: " + call.Stdout, error);
+        }
+        Require(envelope != null && Equals(envelope["v"], 1) && Equals(envelope["ok"], true) &&
+            envelope["data"] is Dictionary<string, object>, "Captured fake Core stdout/JSON: " + call.Stdout);
+    }
+
+    private static void RequireMatchingCoreCall(FakeCoreCall fake, FakeCoreCall bridge, string command, string path)
+    {
+        RequireCall(fake, command, path);
+        RequireCall(bridge, command, path);
+        Require(fake.ExitCode == bridge.ExitCode && fake.Stdout == bridge.Stdout && fake.Stderr == bridge.Stderr,
+            "fake Core vs OfficeGitBridge child output mismatch for " + command + " " + path +
+            " | fake exit=" + fake.ExitCode + " bridge exit=" + bridge.ExitCode +
+            " | fake stderr=" + fake.Stderr + " bridge stderr=" + bridge.Stderr +
+            " | fake stdout=" + fake.Stdout + " bridge stdout=" + bridge.Stdout);
     }
 
     private static void CheckOfflineHost(string probeExe, Assembly addin)
@@ -680,7 +738,10 @@ public static class Probe
         File.WriteAllText(otherPath, "synthetic offline workbook two");
         Environment.SetEnvironmentVariable("OFFICEGIT_BIN", probeExe);
         string directLog = Path.Combine(scenario, "fake-core-direct.jsonl");
+        string directBridgeLog = Path.Combine(scenario, "fake-core-direct-process.jsonl");
         Environment.SetEnvironmentVariable("OFFICEGIT_FAKE_LOG", directLog);
+        bridgeLogPath = directBridgeLog;
+        Environment.SetEnvironmentVariable("OFFICEGIT_PROCESS_LOG", directBridgeLog);
         var bridgeType = addin.GetType("OfficeGit.ExcelAddin.OfficeGitBridge", true);
         var bridge = Activator.CreateInstance(bridgeType, true);
         var directStatus = ((Task<Dictionary<string, object>>)bridgeType.GetMethod("StatusAsync",
@@ -688,8 +749,13 @@ public static class Probe
         Require(directStatus["documentId"].ToString() == "document-saved", "fake Core bridge status response");
         Require(ReadCoreCalls().Count == 0, "fake Core logging isolation");
         Require(File.Exists(directLog), "fake Core direct execution log");
+        Require(ReadCoreCallsFrom(directLog).Count == 1 && ReadBridgeCalls().Count == 1,
+            "direct fake Core child/process stdout-stderr-exit logs");
+        RequireMatchingCoreCall(ReadCoreCallsFrom(directLog)[0], ReadBridgeCalls()[0], "status", savedPath);
         Console.WriteLine("PASS: production OfficeGitBridge launched the local fake Core and parsed synthetic status JSON.");
         Environment.SetEnvironmentVariable("OFFICEGIT_FAKE_LOG", coreLogPath);
+        bridgeLogPath = Path.Combine(scenario, "fake-core-process.jsonl");
+        Environment.SetEnvironmentVariable("OFFICEGIT_PROCESS_LOG", bridgeLogPath);
 
         var application = new ProbeApplication
         {
@@ -715,23 +781,31 @@ public static class Probe
                 catch
                 {
                     Console.WriteLine("OnCommit pane after timeout: " + initialState.Text);
+                    foreach (var call in ReadCoreCalls())
+                        Console.WriteLine("fake Core command={0} exitCode={1} stdout=[{2}] stderr=[{3}]",
+                            string.Join(" ", call.Args), call.ExitCode, call.Stdout, call.Stderr);
+                    foreach (var call in ReadBridgeCalls())
+                        Console.WriteLine("OfficeGitBridge child command={0} exitCode={1} stdout=[{2}] stderr=[{3}]",
+                            string.Join(" ", call.Args), call.ExitCode, call.Stdout, call.Stderr);
                     throw;
                 }
                 WaitForPaneIdle(factory.Panes[0].ContentControl);
+                var bridgeCalls = WaitForBridgeCalls(2);
                 Require(factory.Panes.Count == 1 && factory.Calls.Count == 1, "OnCommit CTP create count");
                 Require(factory.Panes[0].Visible && factory.Panes[0].Width == 410, "OnCommit CTP visible and width");
                 Require(((ProbeWindow)factory.Panes[0].Window).Hwnd == 7001, "OnCommit CTP parent window identity");
-                RequireCall(calls[0], "status", savedPath);
-                RequireCall(calls[1], "log", savedPath);
+                RequireMatchingCoreCall(calls[0], bridgeCalls[0], "status", savedPath);
+                RequireMatchingCoreCall(calls[1], bridgeCalls[1], "log", savedPath);
                 Console.WriteLine("PASS: OnCommit Invoke created one visible 410px pane for window 7001; status/log carried the exact saved identity.");
 
                 Require(InvokeDispatch(callback, 2, new ProbeRibbonControl("OfficeGitHistory")) == 0, "OnHistory HRESULT");
                 calls = WaitForCoreCalls(4);
                 WaitForPaneIdle(factory.Panes[0].ContentControl);
+                bridgeCalls = WaitForBridgeCalls(4);
                 Require(factory.Panes.Count == 1 && factory.Calls.Count == 1, "same-window CTP reuse");
                 Require(factory.Panes[0].Visible, "same-window CTP remains visible");
-                RequireCall(calls[2], "status", savedPath);
-                RequireCall(calls[3], "log", savedPath);
+                RequireMatchingCoreCall(calls[2], bridgeCalls[2], "status", savedPath);
+                RequireMatchingCoreCall(calls[3], bridgeCalls[3], "log", savedPath);
                 Console.WriteLine("PASS: OnHistory Invoke reused the same CTP and status/log sequence.");
 
                 application.ActiveWindow = new ProbeWindow { Hwnd = 7002 };
@@ -739,11 +813,12 @@ public static class Probe
                 Require(InvokeDispatch(callback, 3, new ProbeRibbonControl("OfficeGitRefresh")) == 0, "OnRefresh HRESULT");
                 calls = WaitForCoreCalls(6);
                 WaitForPaneIdle(factory.Panes[1].ContentControl);
+                bridgeCalls = WaitForBridgeCalls(6);
                 Require(factory.Panes.Count == 2 && factory.Calls.Count == 2, "cross-window CTP isolation");
                 Require(factory.Panes[1].Visible && factory.Panes[1].Width == 410 &&
                     ((ProbeWindow)factory.Panes[1].Window).Hwnd == 7002, "second window CTP properties");
-                RequireCall(calls[4], "status", otherPath);
-                RequireCall(calls[5], "log", otherPath);
+                RequireMatchingCoreCall(calls[4], bridgeCalls[4], "status", otherPath);
+                RequireMatchingCoreCall(calls[5], bridgeCalls[5], "log", otherPath);
                 Console.WriteLine("PASS: OnRefresh Invoke created an independent CTP for window 7002 and workbook two.");
 
                 var paneType = addin.GetType("OfficeGit.ExcelAddin.HistoryPaneControl", true);
@@ -778,10 +853,11 @@ public static class Probe
                 commitButton.PerformClick();
                 calls = WaitForCoreCalls(10);
                 WaitForPaneIdle(factory.Panes[0].ContentControl);
-                RequireCall(calls[6], "status", savedPath);
-                RequireCall(calls[7], "commit", savedPath);
-                RequireCall(calls[8], "status", savedPath);
-                RequireCall(calls[9], "log", savedPath);
+                bridgeCalls = WaitForBridgeCalls(10);
+                RequireMatchingCoreCall(calls[6], bridgeCalls[6], "status", savedPath);
+                RequireMatchingCoreCall(calls[7], bridgeCalls[7], "commit", savedPath);
+                RequireMatchingCoreCall(calls[8], bridgeCalls[8], "status", savedPath);
+                RequireMatchingCoreCall(calls[9], bridgeCalls[9], "log", savedPath);
                 Require(Array.IndexOf(calls[7].Args, "synthetic offline commit") > 0 &&
                     Array.IndexOf(calls[7].Args, "head-saved") > 0,
                     "saved synthetic workbook commit message/expected-head identity");
@@ -798,6 +874,7 @@ public static class Probe
         }
         Environment.SetEnvironmentVariable("OFFICEGIT_BIN", null);
         Environment.SetEnvironmentVariable("OFFICEGIT_FAKE_LOG", null);
+        Environment.SetEnvironmentVariable("OFFICEGIT_PROCESS_LOG", null);
     }
 
     private static int RunFakeCore(string[] args)
@@ -805,9 +882,9 @@ public static class Probe
         Require(args.Length >= 3, "fake Core usage");
         string log = Environment.GetEnvironmentVariable("OFFICEGIT_FAKE_LOG");
         Require(!string.IsNullOrEmpty(log), "fake Core log environment");
-        File.AppendAllText(log, Serializer.Serialize(new FakeCoreCall { Args = args }) + Environment.NewLine, new UTF8Encoding(false));
         string command = args[0];
         var data = new Dictionary<string, object>();
+        int exitCode = 0;
         if (command == "status")
         {
             data["documentId"] = "document-saved";
@@ -815,12 +892,22 @@ public static class Probe
             data["diskState"] = "dirty";
         }
         else if (command == "log") data["revisions"] = new object[0];
-        else if (command != "commit") return 2;
-        Console.WriteLine(Serializer.Serialize(new Dictionary<string, object>
+        else if (command != "commit")
+        {
+            exitCode = 2;
+            var failed = new FakeCoreCall { Args = args, Stdout = "", Stderr = "unsupported fake Core command", ExitCode = exitCode };
+            File.AppendAllText(log, Serializer.Serialize(failed) + Environment.NewLine, new UTF8Encoding(false));
+            Console.Error.WriteLine(failed.Stderr);
+            return exitCode;
+        }
+        string stdout = Serializer.Serialize(new Dictionary<string, object>
         {
             { "v", 1 }, { "ok", true }, { "data", data }
-        }));
-        return 0;
+        }) + Environment.NewLine;
+        var call = new FakeCoreCall { Args = args, Stdout = stdout, Stderr = "", ExitCode = exitCode };
+        File.AppendAllText(log, Serializer.Serialize(call) + Environment.NewLine, new UTF8Encoding(false));
+        Console.Write(stdout);
+        return exitCode;
     }
 
     private static void CheckWorkbookState(object connect, int windowId, string expectedPath, bool expectedSaved, string expectedLabel)
@@ -899,7 +986,11 @@ public static class Probe
                 CheckContract(type, local(type.Name));
             CheckDispatch(Activator.CreateInstance(local("Connect")), lifecycle, ribbon, consumer);
             CheckPiaFactoryPane(office);
-            CheckOfflineHost(Path.GetFullPath(Environment.GetCommandLineArgs()[0]), addin);
+            for (int run = 1; run <= 3; run++)
+            {
+                Console.WriteLine("Offline callback/PerformClick run {0}/3.", run);
+                CheckOfflineHost(Path.GetFullPath(Environment.GetCommandLineArgs()[0]), addin);
+            }
             Console.WriteLine("PASS: COM ABI and Ribbon DISPIDs OnCommit=1, OnHistory=2, OnRefresh=3 (no Excel host).");
             return 0;
         }

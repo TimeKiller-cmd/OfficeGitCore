@@ -52,6 +52,20 @@ namespace OfficeGit.ExcelAddin
                     }
                     string output = await stdout.ConfigureAwait(false);
                     string diagnostic = await stderr.ConfigureAwait(false);
+                    string tracePath = Environment.GetEnvironmentVariable("OFFICEGIT_PROCESS_LOG");
+                    if (!string.IsNullOrEmpty(tracePath))
+                    {
+                        var trace = new Dictionary<string, object>
+                        {
+                            { "Args", args.ToArray() },
+                            { "ExitCode", process.ExitCode },
+                            { "Stdout", output },
+                            { "Stderr", diagnostic }
+                        };
+                        File.AppendAllText(tracePath,
+                            new JavaScriptSerializer { MaxJsonLength = 32 * 1024 * 1024 }.Serialize(trace) + Environment.NewLine,
+                            new UTF8Encoding(false));
+                    }
                     return Parse(output, diagnostic, process.ExitCode);
                 }
             });

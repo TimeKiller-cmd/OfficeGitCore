@@ -43,7 +43,9 @@ foreach ($arch in @('x86', 'x64')) {
 }
 ~~~
 
-探针输出包括每次 IDispatch::Invoke 的 DISPID、参数数和 HRESULT，以及 factory/pane 官方 IID 的成功/拒绝 QI HRESULT；COM stream 与正式调用记录、合成 Core JSONL 及探针 EXE 均放入隔离证据目录。探针不注册加载项、不启动 Excel、不打开真实工作簿。真实 Office 对象传入、真实 Ribbon 点击和 Excel pane 创建仍缺测，不得据此声称 Excel 宿主验收通过。
+探针输出包括每次 IDispatch::Invoke 的 DISPID、参数数和 HRESULT，以及 factory/pane 官方 IID 的成功/拒绝 QI HRESULT。测试设置 OFFICEGIT_PROCESS_LOG 后，OfficeGitBridge 会把每个子进程的实收参数、原始 stdout/stderr 和 exitCode 以 JSONL 写入合成场景目录；它与 fake Core 自记的返回内容逐条比对，可直接检查 x64 协议故障是否来自 child 输出。每个 x86/x64 探针连续运行三个独立合成场景。COM marshal 临时流、调用记录和探针 EXE 均限制在隔离证据目录。
+
+探针不注册加载项、不启动 Excel、不打开真实工作簿。真实 Office 对象传入、真实 Ribbon 点击和 Excel pane 创建仍缺测，不得据此声称 Excel 宿主验收通过。
 
 ## 手动注册与注销
 
