@@ -427,7 +427,7 @@ fn json_and_version() {
 }
 
 #[test]
-fn semantic_diff_preserves_group_connector_and_unsupported_contracts() {
+fn core_diff_preserves_adapter_changes_and_unsupported() {
     let ws = Workspace::new();
     let python = std::env::var_os("OFFICEGIT_PYTHON").unwrap_or_else(|| "python".into());
     let fixtures = r#"
