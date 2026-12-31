@@ -191,6 +191,14 @@ class VisioAdapterTest(unittest.TestCase):
         payload = json.loads(proc.stdout)
         self.assertEqual(payload["format"], "vsdx")
         self.assertEqual(payload["changes"][0]["type"], "topology_change")
+        topology = payload["changes"][0]
+        self.assertEqual(topology["connector_id"], "10")
+        self.assertEqual(topology["before"]["end_glue"],
+                         [{"to_sheet": "2", "to_cell": "PinX", "to_part": "3"}])
+        self.assertEqual(topology["after"]["end_glue"],
+                         [{"to_sheet": "3", "to_cell": "PinX", "to_part": "3"}])
+        self.assertTrue({"shapesheet_formulas", "layers", "masters", "connector_routing"}
+                        <= set(payload["unsupported"]))
 
 
 if __name__ == "__main__":

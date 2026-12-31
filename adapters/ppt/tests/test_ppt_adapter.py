@@ -80,6 +80,36 @@ class PptAdapterTest(unittest.TestCase):
         self.assertEqual(payload["format"], "pptx")
         self.assertIsInstance(payload["changes"], list)
         self.assertIsInstance(payload["unsupported"], list)
+        self.assertIn("group_structure", payload["unsupported"])
+
+    def test_cli_json_preserves_nested_group_path(self):
+        before = self.root / "before.pptx"
+        after = self.root / "after.pptx"
+        prs = Presentation()
+        slide = prs.slides.add_slide(prs.slide_layouts[6])
+        outer = slide.shapes.add_group_shape()
+        inner = outer.shapes.add_group_shape()
+        text = inner.shapes.add_textbox(Inches(1), Inches(1), Inches(2), Inches(1))
+        text.text = "OLD"
+        prs.save(before)
+        text.text = "NEW"
+        prs.save(after)
+
+        proc = subprocess.run(
+            [sys.executable, "-B", str(Path(ppt_diff.__file__)), str(before), str(after), "--json"],
+            capture_output=True, text=True, check=True,
+        )
+        payload = json.loads(proc.stdout)
+        change, = payload["changes"]
+        self.assertEqual(change["type"], "text_change")
+        self.assertEqual(change["slide_id"], slide.slide_id)
+        self.assertEqual(change["shape_id"], str(text.shape_id))
+        self.assertEqual(change["group_path"], [
+            {"shape_id": str(outer.shape_id), "shape_name": outer.name},
+            {"shape_id": str(inner.shape_id), "shape_name": inner.name},
+        ])
+        self.assertEqual((change["before"], change["after"]), ("OLD", "NEW"))
+        self.assertIn("group_structure", payload["unsupported"])
 
     def test_nested_group_text_change_preserves_slide_and_shape_id(self):
         before = self.root / "before.pptx"
