@@ -1,0 +1,9 @@
+target/
+__pycache__/
+*.py[cod]
+bin/
+obj/
+*.dll
+*.pdb
+.DS_Store
+AGENTS.md
