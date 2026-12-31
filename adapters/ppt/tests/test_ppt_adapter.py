@@ -101,7 +101,36 @@ class PptAdapterTest(unittest.TestCase):
         self.assertEqual((change["type"], change["slide_id"], change["shape_id"]),
                          ("text_change", slide.slide_id, str(label.shape_id)))
         self.assertEqual((change["before"], change["after"]), ("Before", "After"))
+        self.assertEqual(change["group_path"], [
+            {"shape_id": str(group.shape_id), "shape_name": group.name},
+            {"shape_id": str(inner.shape_id), "shape_name": inner.name},
+        ])
         self.assertEqual(ppt_diff.diff_presentations(before, before)["changes"], [])
+
+    def test_group_path_uses_sibling_identity_and_top_level_stays_empty(self):
+        before = self.root / "before.pptx"
+        after = self.root / "after.pptx"
+        prs = Presentation()
+        slide = prs.slides.add_slide(prs.slide_layouts[6])
+        groups = [slide.shapes.add_group_shape() for _ in range(2)]
+        labels = []
+        for group, value in zip(groups, ("Same", "Same")):
+            label = group.shapes.add_textbox(Inches(1), Inches(2), Inches(2), Inches(1))
+            label.text = value
+            labels.append(label)
+        top = slide.shapes.add_textbox(Inches(1), Inches(4), Inches(2), Inches(1))
+        top.text = "Top"
+        prs.save(before)
+        labels[1].text = "Changed"
+        top.text = "Top changed"
+        prs.save(after)
+
+        changes = ppt_diff.diff_presentations(before, after)["changes"]
+        nested = next(change for change in changes if change["shape_id"] == str(labels[1].shape_id))
+        top_level = next(change for change in changes if change["shape_id"] == str(top.shape_id))
+        self.assertEqual(nested["group_path"], [{"shape_id": str(groups[1].shape_id),
+                                                   "shape_name": groups[1].name}])
+        self.assertNotIn("group_path", top_level)
 
 
 if __name__ == "__main__":

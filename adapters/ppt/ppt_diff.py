@@ -16,11 +16,12 @@ def _sha8(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:8]
 
 
-def _iter_shapes(shapes):
+def _iter_shapes(shapes, group_path=()):
     for shape in shapes:
-        yield shape
+        yield shape, group_path
         if shape.shape_type == MSO_SHAPE_TYPE.GROUP:
-            yield from _iter_shapes(shape.shapes)
+            child_path = (*group_path, {"shape_id": str(shape.shape_id), "shape_name": shape.name})
+            yield from _iter_shapes(shape.shapes, child_path)
 
 
 def _extract_slide(slide, index: int) -> dict:
@@ -29,14 +30,17 @@ def _extract_slide(slide, index: int) -> dict:
         title = slide.shapes.title.text_frame.text.strip()
     shapes = {}
     tables = {}
-    for sh in _iter_shapes(slide.shapes):
+    table_paths = {}
+    for sh, group_path in _iter_shapes(slide.shapes):
         sid = str(sh.shape_id)
         if sh.has_text_frame:
-            shapes[sid] = {"name": sh.name, "text": sh.text_frame.text}
+            shapes[sid] = {"name": sh.name, "text": sh.text_frame.text,
+                           "group_path": list(group_path)}
         if sh.has_table:
             tables[sid] = [
                 [cell.text for cell in row.cells] for row in sh.table.rows
             ]
+            table_paths[sid] = list(group_path)
     notes = ""
     if slide.has_notes_slide and slide.notes_slide.notes_text_frame is not None:
         notes = slide.notes_slide.notes_text_frame.text.strip()
@@ -47,6 +51,7 @@ def _extract_slide(slide, index: int) -> dict:
         "title": title,
         "shapes": shapes,
         "tables": tables,
+        "table_paths": table_paths,
         "notes": notes,
         "fingerprint": fingerprint,
     }
@@ -122,6 +127,7 @@ def diff_presentations(before_path: str | Path, after_path: str | Path) -> dict:
                     "slide_id": sid,
                     "slide_index": a["index"],
                     "shape_id": sh_id,
+                    **({"group_path": a_sh["group_path"]} if a_sh["group_path"] else {}),
                     "after": a_sh["text"],
                     "confidence": "high",
                     "evidence": "shape_id",
@@ -132,6 +138,7 @@ def diff_presentations(before_path: str | Path, after_path: str | Path) -> dict:
                     "slide_id": sid,
                     "slide_index": a["index"],
                     "shape_id": sh_id,
+                    **({"group_path": b_sh["group_path"]} if b_sh["group_path"] else {}),
                     "before": b_sh["text"],
                     "confidence": "high",
                     "evidence": "shape_id",
@@ -143,6 +150,7 @@ def diff_presentations(before_path: str | Path, after_path: str | Path) -> dict:
                     "slide_index": a["index"],
                     "shape_id": sh_id,
                     "shape_name": a_sh["name"],
+                    **({"group_path": a_sh["group_path"]} if a_sh["group_path"] else {}),
                     "before": b_sh["text"],
                     "after": a_sh["text"],
                     "confidence": "high",
@@ -156,6 +164,8 @@ def diff_presentations(before_path: str | Path, after_path: str | Path) -> dict:
                     "slide_id": sid,
                     "slide_index": a["index"],
                     "shape_id": tbl_id,
+                    **({"group_path": a["table_paths"].get(tbl_id, b["table_paths"].get(tbl_id, []))}
+                       if a["table_paths"].get(tbl_id, b["table_paths"].get(tbl_id, [])) else {}),
                     "before": b["tables"].get(tbl_id),
                     "after": a["tables"].get(tbl_id),
                     "confidence": "high",

@@ -26,7 +26,7 @@ def _parse_xml(zf: ZipFile, member: str) -> etree._Element:
     return etree.fromstring(zf.read(member), parser=parser)
 
 
-def _read_connectors(page_xml, endpoint_cells):
+def _read_connectors(page_xml):
     glue = {}
     for el in page_xml.iter():
         if _local(el.tag) != "Connect":
@@ -38,25 +38,30 @@ def _read_connectors(page_xml, endpoint_cells):
             glue.setdefault(source, {}).setdefault(side, set()).add(
                 (target, el.get("ToCell", ""), el.get("ToPart", "")))
 
-    connectors = {}
-    for connector_id in endpoint_cells.keys() | glue.keys():
-        cells = endpoint_cells.get(connector_id, {})
-        state = {}
-        for side in ("begin", "end"):
-            ports = glue.get(connector_id, {}).get(side, ())
-            targets = {port[0] for port in ports}
-            state[side] = next(iter(targets)) if len(targets) == 1 else None
-            if ports:
-                state[f"{side}_glue"] = [
-                    {"to_sheet": target, "to_cell": cell, "to_part": part}
-                    for target, cell, part in sorted(ports)
-                ]
-            else:
-                x, y = (cells.get(side.title() + axis) for axis in ("X", "Y"))
-                if x is not None or y is not None:
-                    state[f"{side}_position"] = {"x": x, "y": y}
-        connectors[connector_id] = state
-    return connectors
+    return glue
+
+
+def _connector_state(endpoint_cells, glue, connector_id):
+    cells = endpoint_cells.get(connector_id, {})
+    state = {}
+    for side in ("begin", "end"):
+        ports = glue.get(connector_id, {}).get(side, ())
+        targets = {port[0] for port in ports}
+        state[side] = next(iter(targets)) if len(targets) == 1 else None
+        if ports:
+            state[f"{side}_glue"] = [
+                {"to_sheet": target, "to_cell": cell, "to_part": part}
+                for target, cell, part in sorted(ports)
+            ]
+        else:
+            x, y = (cells.get(side.title() + axis) for axis in ("X", "Y"))
+            if x is not None or y is not None:
+                state[f"{side}_position"] = {"x": x, "y": y}
+    return state
+
+
+def _glue_state(state):
+    return {key: value for key, value in (state or {}).items() if key.endswith("_glue")}
 
 
 def _load_vsdx(path: str | Path) -> dict[str, dict]:
@@ -108,7 +113,11 @@ def _load_vsdx(path: str | Path) -> dict[str, dict]:
                     "pin_x": cells.get("PinX") or "",
                     "pin_y": cells.get("PinY") or "",
                 }
-            pages[page_name] = {"shapes": shapes, "connectors": _read_connectors(page_xml, endpoint_cells)}
+            pages[page_name] = {
+                "shapes": shapes,
+                "endpoint_cells": endpoint_cells,
+                "glue": _read_connectors(page_xml),
+            }
     return pages
 
 
@@ -161,16 +170,20 @@ def diff_visio(before_path: str | Path, after_path: str | Path) -> dict:
                     "evidence": "pin_xy",
                 })
 
-        b_conn = before[page_name]["connectors"]
-        a_conn = after[page_name]["connectors"]
-        for cid in sorted(set(b_conn) | set(a_conn)):
-            if b_conn.get(cid) != a_conn.get(cid):
+        old_page, new_page = before[page_name], after[page_name]
+        b_glue, a_glue = old_page["glue"], new_page["glue"]
+        for cid in sorted(set(b_glue) | set(a_glue)):
+            b_conn = (_connector_state(old_page["endpoint_cells"], b_glue, cid)
+                      if cid in old_page["shapes"] else None)
+            a_conn = (_connector_state(new_page["endpoint_cells"], a_glue, cid)
+                      if cid in new_page["shapes"] else None)
+            if _glue_state(b_conn) != _glue_state(a_conn):
                 changes.append({
                     "type": "topology_change",
                     "page": page_name,
                     "connector_id": cid,
-                    "before": b_conn.get(cid),
-                    "after": a_conn.get(cid),
+                    "before": b_conn,
+                    "after": a_conn,
                     "confidence": "high",
                     "evidence": "connector_endpoints",
                 })

@@ -19,11 +19,14 @@ PKG_R = "http://schemas.openxmlformats.org/package/2006/relationships"
 def _write_vsdx(path: Path, *, text_a: str = "Laser", pin_x_a: str = "2.0",
                 end_target: str = "2", end_port: str = "PinX", end_part: str = "3",
                 has_connector: bool = True, glue_begin: bool = True, glue_end: bool = True,
-                end_x: str = "5.0", reverse_glue: bool = False) -> None:
+                end_x: str = "5.0", end_y: str = "3.0", ordinary_line: bool = False,
+                reverse_glue: bool = False) -> None:
     connector = (
         '<Shape ID="10" Name="Link1"><Text/>'
         '<Cell N="BeginX" V="2.0"/><Cell N="BeginY" V="3.0"/>'
-        f'<Cell N="EndX" V="{end_x}"/><Cell N="EndY" V="3.0"/>'
+        f'<Cell N="EndX" V="{end_x}"/><Cell N="EndY" V="{end_y}"/>'
+        f'<Cell N="OneD" V="1"/>'
+        f'<Cell N="Type" V="{"Line" if ordinary_line else "Shape"}"/>'
         '</Shape>'
     ) if has_connector else ""
     glue = []
@@ -108,20 +111,15 @@ class VisioAdapterTest(unittest.TestCase):
                 self.assertEqual(change["after"]["end_glue"],
                                  [{"to_sheet": "2", "to_cell": cell, "to_part": part}])
 
-    def test_unglued_connector_is_an_entity_when_added_and_deleted(self):
+    def test_unproven_unglued_shape_is_not_misclassified_when_added_or_deleted(self):
         before = self.root / "before.vsdx"
         after = self.root / "after.vsdx"
         _write_vsdx(before, has_connector=False)
         _write_vsdx(after, glue_begin=False, glue_end=False)
-        for left, right, absent, present in ((before, after, "before", "after"),
-                                             (after, before, "after", "before")):
-            changes = visio_diff.diff_visio(left, right)["changes"]
-            topology, = (change for change in changes if change["type"] == "topology_change")
-            self.assertEqual(topology["connector_id"], "10")
-            self.assertIsNone(topology[absent])
-            self.assertIsNone(topology[present]["begin"])
-            self.assertIsNone(topology[present]["end"])
-            self.assertEqual(topology[present]["end_position"], {"x": "5.0", "y": "3.0"})
+        added = visio_diff.diff_visio(before, after)["changes"]
+        deleted = visio_diff.diff_visio(after, before)["changes"]
+        self.assertEqual([change["type"] for change in added], ["shape_added"])
+        self.assertEqual([change["type"] for change in deleted], ["shape_deleted"])
 
     def test_distinguishes_ungluing_from_deletion_and_tracks_free_endpoint(self):
         before = self.root / "before.vsdx"
@@ -138,10 +136,48 @@ class VisioAdapterTest(unittest.TestCase):
 
         _write_vsdx(before, glue_end=False)
         _write_vsdx(after, glue_end=False, end_x="8.0")
+        self.assertEqual(visio_diff.diff_visio(before, after)["changes"], [])
+
+    def test_free_endpoint_geometry_never_changes_topology(self):
+        before = self.root / "before.vsdx"
+        after = self.root / "after.vsdx"
+        _write_vsdx(before, glue_begin=False, glue_end=False)
+        for changes in (("5.0", "7.0"), ("8.0", "3.0")):
+            with self.subTest(end=changes):
+                _write_vsdx(after, glue_begin=False, glue_end=False,
+                            end_x=changes[0], end_y=changes[1])
+                self.assertEqual(visio_diff.diff_visio(before, after)["changes"], [])
+        _write_vsdx(before, glue_begin=True, glue_end=False)
+        for changes in (("5.0", "7.0"), ("8.0", "3.0")):
+            with self.subTest(proven_connector_end=changes):
+                _write_vsdx(after, glue_begin=True, glue_end=False,
+                            end_x=changes[0], end_y=changes[1])
+                self.assertEqual(visio_diff.diff_visio(before, after)["changes"], [])
+
+    def test_unproven_ordinary_line_is_only_a_shape_not_a_connector(self):
+        before = self.root / "before.vsdx"
+        after = self.root / "after.vsdx"
+        _write_vsdx(before, has_connector=False)
+        _write_vsdx(after, glue_begin=False, glue_end=False, ordinary_line=True)
+        changes = visio_diff.diff_visio(before, after)["changes"]
+        self.assertEqual([change["type"] for change in changes], ["shape_added"])
+
+    def test_proven_connector_retains_ports_and_detach_state_without_geometry_noise(self):
+        before = self.root / "before.vsdx"
+        after = self.root / "after.vsdx"
+        _write_vsdx(before, end_port="Connections.X1", end_part="100")
+        _write_vsdx(after, end_port="Connections.X2", end_part="101", end_x="9.0")
         change, = visio_diff.diff_visio(before, after)["changes"]
         self.assertEqual(change["type"], "topology_change")
-        self.assertEqual(change["before"]["end_position"], {"x": "5.0", "y": "3.0"})
-        self.assertEqual(change["after"]["end_position"], {"x": "8.0", "y": "3.0"})
+        self.assertEqual(change["before"]["begin_glue"],
+                         [{"to_sheet": "1", "to_cell": "PinX", "to_part": "3"}])
+        self.assertEqual(change["after"]["end_glue"],
+                         [{"to_sheet": "2", "to_cell": "Connections.X2", "to_part": "101"}])
+        _write_vsdx(after, glue_begin=False, glue_end=False, end_x="9.0")
+        detached, = visio_diff.diff_visio(before, after)["changes"]
+        self.assertEqual(detached["before"]["begin"], "1")
+        self.assertIsNone(detached["after"]["begin"])
+        self.assertEqual(detached["after"]["end_position"], {"x": "9.0", "y": "3.0"})
 
     def test_cli_json_output(self):
         a = self.root / "a.vsdx"
