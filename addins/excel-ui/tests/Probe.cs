@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Reflection;
@@ -9,6 +10,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using System.Linq.Expressions;
 using System.Web.Script.Serialization;
+using System.Windows.Forms;
 using System.Xml.Linq;
 using OfficeGit.ExcelAddin;
 
@@ -47,12 +49,29 @@ public static class Probe
         {
             Window = window;
             ContentControl = content;
+            content.ParentChanged += (sender, args) =>
+            {
+                var control = (HistoryPaneControl)sender;
+                if (control.Parent != null) OwnerForm = control.FindForm();
+            };
         }
 
         public string Title { get; set; }
         public object Application { get { return null; } }
         public object Window { get; private set; }
-        public bool Visible { get; set; }
+        public Form OwnerForm { get; set; }
+        private bool visible;
+        public bool Visible
+        {
+            get { return visible; }
+            set
+            {
+                TracePia("pane-visible-enter=" + value);
+                visible = value;
+                if (OwnerForm != null && OwnerForm.Visible != value) OwnerForm.Visible = value;
+                TracePia("pane-visible-exit=" + value);
+            }
+        }
         public object ContentControl { get; private set; }
         public int Height { get; set; }
         public int Width { get; set; }
@@ -67,14 +86,19 @@ public static class Probe
     {
         public readonly List<ProbeTaskPane> Panes = new List<ProbeTaskPane>();
         public readonly List<string> Calls = new List<string>();
+        public object LastParent { get; private set; }
 
         public _CustomTaskPane CreateCTP(string progId, string title, object parent)
         {
             Require(progId == "OfficeGit.ExcelAddin.HistoryPane", "CTP ProgID marshaling");
             Require(title == "OfficeGit 提交历史", "CTP title marshaling");
             Require(parent != null, "CTP parent marshaling");
+            LastParent = parent;
             Calls.Add(progId + "|" + title);
             var pane = new ProbeTaskPane(parent, new HistoryPaneControl()) { Title = title };
+            pane.OwnerForm = new Form { Text = title, Width = 460, Height = 360, ShowInTaskbar = false };
+            pane.OwnerForm.Controls.Add((Control)pane.ContentControl);
+            pane.OwnerForm.Show();
             Panes.Add(pane);
             return pane;
         }
@@ -149,8 +173,44 @@ public static class Probe
         public string[] Args { get; set; }
     }
 
+    [DllImport("ole32.dll")]
+    private static extern int CreateStreamOnHGlobal(IntPtr memory, bool deleteOnRelease,
+        out System.Runtime.InteropServices.ComTypes.IStream stream);
+
+    [DllImport("ole32.dll")]
+    private static extern int GetHGlobalFromStream(System.Runtime.InteropServices.ComTypes.IStream stream, out IntPtr memory);
+
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr GlobalLock(IntPtr memory);
+
+    [DllImport("kernel32.dll")]
+    private static extern bool GlobalUnlock(IntPtr memory);
+
+    [DllImport("kernel32.dll", EntryPoint = "GlobalSize")]
+    private static extern UIntPtr GlobalSizeNative(IntPtr memory);
+
+    [DllImport("ole32.dll")]
+    private static extern int CoMarshalInterface(System.Runtime.InteropServices.ComTypes.IStream stream,
+        ref Guid iid, IntPtr unknown, int destinationContext, IntPtr destinationContextData, int marshalFlags);
+
+    [DllImport("ole32.dll")]
+    private static extern int CoReleaseMarshalData(System.Runtime.InteropServices.ComTypes.IStream stream);
+
+    [DllImport("ole32.dll")]
+    private static extern int CoUnmarshalInterface(System.Runtime.InteropServices.ComTypes.IStream stream,
+        ref Guid iid, out IntPtr value);
+
+    [DllImport("ole32.dll")]
+    private static extern int CoWaitForMultipleHandles(uint flags, uint timeoutMilliseconds, uint handleCount,
+        IntPtr[] handles, out uint signaledIndex);
+
     private static string coreLogPath;
     private static readonly JavaScriptSerializer Serializer = new JavaScriptSerializer();
+    private static void TracePia(string entry)
+    {
+        string path = Environment.GetEnvironmentVariable("OFFICEGIT_PIA_PARENT_TRACE");
+        if (!string.IsNullOrEmpty(path)) File.AppendAllText(path, entry + Environment.NewLine, new UTF8Encoding(false));
+    }
 
     [UnmanagedFunctionPointer(CallingConvention.StdCall)]
     private delegate int ConnectApplication(IntPtr self, [MarshalAs(UnmanagedType.IDispatch)] object application,
@@ -174,6 +234,209 @@ public static class Probe
         return result;
     }
 
+    private static void CheckRejectedQuery(object value, string label)
+    {
+        var unknown = Marshal.GetIUnknownForObject(value);
+        IntPtr queried = IntPtr.Zero;
+        try
+        {
+            Guid iid = new Guid("7C88D1A7-73B5-4244-B907-1AF0DCE8468B");
+            int hr = Marshal.QueryInterface(unknown, ref iid, out queried);
+            Console.WriteLine("IUnknown::QueryInterface {0} unsupported IID={1} HRESULT=0x{2:X8} ptr={3}.",
+                label, iid, hr, queried != IntPtr.Zero);
+            Require(hr == unchecked((int)0x80004002) && queried == IntPtr.Zero,
+                label + " must reject an unsupported IID with E_NOINTERFACE and a null pointer");
+        }
+        finally
+        {
+            if (queried != IntPtr.Zero) Marshal.Release(queried);
+            Marshal.Release(unknown);
+        }
+    }
+
+    private static void CheckPiaFactoryPane(Assembly office)
+    {
+        var piaFactoryType = office.GetType("Microsoft.Office.Core.ICTPFactory", true);
+        var piaFactory = new ProbeTaskPaneFactory();
+        CheckRejectedQuery(piaFactory, "nonempty ICTPFactory");
+        string marshalPath = Path.Combine(Path.GetDirectoryName(Environment.GetCommandLineArgs()[0]),
+            "pia-factory-" + Guid.NewGuid().ToString("N") + ".bin");
+        string resultPath = Path.Combine(Path.GetDirectoryName(Environment.GetCommandLineArgs()[0]),
+            "pia-result-" + Guid.NewGuid().ToString("N") + ".txt");
+        string parentTrace = resultPath + ".parenttrace";
+        Environment.SetEnvironmentVariable("OFFICEGIT_PIA_PARENT_TRACE", parentTrace);
+        var unknown = Marshal.GetIUnknownForObject(piaFactory);
+        IntPtr queried = IntPtr.Zero;
+        System.Runtime.InteropServices.ComTypes.IStream stream = null;
+        try
+        {
+            Guid iid = piaFactoryType.GUID;
+            int hr = Marshal.QueryInterface(unknown, ref iid, out queried);
+            Console.WriteLine("IUnknown::QueryInterface nonempty ICTPFactory IID={0} HRESULT=0x{1:X8} ptr={2}.",
+                iid, hr, queried != IntPtr.Zero);
+            CheckHResult(hr, "nonempty ICTPFactory PIA IID QueryInterface");
+            Require(queried != IntPtr.Zero, "factory QI returned null");
+            CheckHResult(CreateStreamOnHGlobal(IntPtr.Zero, true, out stream), "CreateStreamOnHGlobal factory");
+            CheckHResult(CoMarshalInterface(stream, ref iid, queried, 2, IntPtr.Zero, 0), "CoMarshalInterface factory");
+            IntPtr memory;
+            CheckHResult(GetHGlobalFromStream(stream, out memory), "GetHGlobalFromStream factory");
+            int length = checked((int)GlobalSizeNative(memory).ToUInt64());
+            IntPtr locked = GlobalLock(memory);
+            Require(locked != IntPtr.Zero && length > 0, "marshaled factory COM stream data");
+            try
+            {
+                var bytes = new byte[length];
+                Marshal.Copy(locked, bytes, 0, length);
+                File.WriteAllBytes(marshalPath, bytes);
+            }
+            finally { GlobalUnlock(memory); }
+            Console.WriteLine("PASS: nonempty factory passed explicit QI and marshaled to an isolated PIA client process.");
+        }
+        finally
+        {
+            if (queried != IntPtr.Zero) Marshal.Release(queried);
+            Marshal.Release(unknown);
+        }
+
+        var start = new ProcessStartInfo(Environment.GetCommandLineArgs()[0],
+            Quote("pia-factory") + " " + Quote(marshalPath) + " " + Quote(resultPath) + " " +
+            Quote(office.Location))
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true
+        };
+        using (var process = Process.Start(start))
+        {
+            Task<string> stdout = process.StandardOutput.ReadToEndAsync();
+            Task<string> stderr = process.StandardError.ReadToEndAsync();
+            DateTime limit = DateTime.UtcNow.AddSeconds(60);
+            var waitHandles = new[] { process.Handle };
+            while (!process.HasExited && DateTime.UtcNow < limit)
+            {
+                uint signaledIndex;
+                int hr = CoWaitForMultipleHandles(10, 100, 1, waitHandles, out signaledIndex);
+                System.Windows.Forms.Application.DoEvents();
+                if (hr != 0 && hr != unchecked((int)0x80010115))
+                    CheckHResult(hr, "COM-aware STA wait for PIA RCW client");
+            }
+            if (!process.HasExited)
+            {
+                string stage = resultPath + ".stage";
+                if (File.Exists(stage)) Console.WriteLine("PIA client stage: " + File.ReadAllText(stage));
+                if (File.Exists(parentTrace)) Console.WriteLine("PIA parent trace: " + File.ReadAllText(parentTrace));
+                process.Kill();
+                throw new TimeoutException("PIA factory client process did not finish.");
+            }
+            Console.Write(stdout.GetAwaiter().GetResult());
+            Console.Error.Write(stderr.GetAwaiter().GetResult());
+            Require(process.ExitCode == 0, "PIA factory client exit " + process.ExitCode);
+        }
+        var clientResult = Serializer.Deserialize<Dictionary<string, object>>(File.ReadAllText(resultPath));
+        Require((string)clientResult["parent"] == "7117" && (string)clientResult["title"] == "OfficeGit 提交历史" &&
+            (string)clientResult["width"] == "437" && (string)clientResult["visible"] == "True" &&
+            (string)clientResult["deleted"] == "True", "PIA client RCW member values and Delete");
+        Require(piaFactory.Calls.Count == 1 && piaFactory.Panes.Count == 1 &&
+            piaFactory.Panes[0].Width == 437 && piaFactory.Panes[0].Visible && piaFactory.Panes[0].Deleted,
+            "marshaled PIA factory/pane calls reached nonempty fake COM objects");
+        CheckRejectedQuery(piaFactory.Panes[0], "nonempty _CustomTaskPane");
+        Console.WriteLine("PASS: isolated PIA RCW called CreateCTP and pane Title/Width/Visible/Delete with verified HRESULTs and parameters.");
+        if (stream != null) Marshal.ReleaseComObject(stream);
+        Require(piaFactory.LastParent != null, "PIA CreateCTP parent COM parameter was received by the fake factory");
+        ((IDisposable)piaFactory.Panes[0].ContentControl).Dispose();
+        piaFactory.Panes[0].OwnerForm.Dispose();
+        File.Delete(marshalPath);
+        File.Delete(resultPath);
+        Environment.SetEnvironmentVariable("OFFICEGIT_PIA_PARENT_TRACE", null);
+        Console.WriteLine("PASS: PIA RCW Delete reached the fake pane; both successful QI references were released.");
+    }
+
+    private static string Quote(string value)
+    {
+        return "\"" + value.Replace("\"", "\\\"") + "\"";
+    }
+
+    private static int RunPiaFactoryClient(string marshalPath, string resultPath, string officePath)
+    {
+        File.WriteAllText(resultPath + ".stage", "client-start");
+        var office = Assembly.LoadFrom(officePath);
+        var piaFactoryType = office.GetType("Microsoft.Office.Core.ICTPFactory", true);
+        var piaPaneType = office.GetType("Microsoft.Office.Core._CustomTaskPane", true);
+        byte[] bytes = File.ReadAllBytes(marshalPath);
+        IntPtr memory = Marshal.AllocHGlobal(bytes.Length);
+        try
+        {
+            Marshal.Copy(bytes, 0, memory, bytes.Length);
+            System.Runtime.InteropServices.ComTypes.IStream stream;
+            CheckHResult(CreateStreamOnHGlobal(memory, true, out stream), "CreateStreamOnHGlobal client");
+            memory = IntPtr.Zero;
+            IntPtr marshaledFactory = IntPtr.Zero;
+            Guid iid = piaFactoryType.GUID;
+            try
+            {
+                CheckHResult(CoUnmarshalInterface(stream, ref iid, out marshaledFactory), "CoUnmarshalInterface factory PIA IID");
+                File.WriteAllText(resultPath + ".stage", "factory-unmarshaled");
+                var factoryRcw = Marshal.GetTypedObjectForIUnknown(marshaledFactory, piaFactoryType);
+                Require(piaFactoryType.IsInstanceOfType(factoryRcw), "unmarshaled factory is the official PIA RCW");
+                File.WriteAllText(resultPath + ".stage", "factory-rcw-created");
+                var parent = new ProbeWindow { Hwnd = 7117 };
+                File.WriteAllText(resultPath + ".stage", "before-create-ctp");
+                var returnedPane = piaFactoryType.GetMethod("CreateCTP").Invoke(factoryRcw,
+                    new object[] { "OfficeGit.ExcelAddin.HistoryPane", "OfficeGit 提交历史", parent });
+                File.WriteAllText(resultPath + ".stage", "after-create-ctp");
+                Require(piaPaneType.IsInstanceOfType(returnedPane), "CreateCTP returned official PIA CustomTaskPane RCW");
+                File.WriteAllText(resultPath + ".stage", "pane-return-type-checked");
+                var paneUnknown = Marshal.GetIUnknownForObject(returnedPane);
+                File.WriteAllText(resultPath + ".stage", "pane-iunknown-acquired");
+                IntPtr paneQuery = IntPtr.Zero;
+                try
+                {
+                    iid = piaPaneType.GUID;
+                    int hr = Marshal.QueryInterface(paneUnknown, ref iid, out paneQuery);
+                    Console.WriteLine("IUnknown::QueryInterface nonempty returned _CustomTaskPane IID={0} HRESULT=0x{1:X8} ptr={2}.",
+                        iid, hr, paneQuery != IntPtr.Zero);
+                    CheckHResult(hr, "nonempty returned _CustomTaskPane PIA IID QueryInterface");
+                    File.WriteAllText(resultPath + ".stage", "pane-qi-succeeded");
+                    var paneRcw = Marshal.GetTypedObjectForIUnknown(paneQuery, piaPaneType);
+                    Require(piaPaneType.IsInstanceOfType(paneRcw), "queried pane is the official PIA RCW");
+                    File.WriteAllText(resultPath + ".stage", "pane-rcw-created");
+                    var title = (string)piaPaneType.GetProperty("Title").GetValue(paneRcw, null);
+                    File.WriteAllText(resultPath + ".stage", "pane-title-read");
+                    var width = piaPaneType.GetProperty("Width");
+                    var visible = piaPaneType.GetProperty("Visible");
+                    Require(title == "OfficeGit 提交历史", "PIA RCW pane title getter");
+                    width.SetValue(paneRcw, 437, null);
+                    File.WriteAllText(resultPath + ".stage", "pane-width-set");
+                    visible.SetValue(paneRcw, true, null);
+                    File.WriteAllText(resultPath + ".stage", "pane-visible-set");
+                    var deleteHr = piaPaneType.GetMethod("Delete").Invoke(paneRcw, null);
+                    File.WriteAllText(resultPath + ".stage", "pane-delete-invoked");
+                    Require(deleteHr == null, "PIA _CustomTaskPane.Delete void HRESULT translation");
+                    var response = new Dictionary<string, object>
+                    {
+                        { "parent", parent.Hwnd.ToString() }, { "title", title },
+                        { "width", width.GetValue(paneRcw, null).ToString() },
+                        { "visible", visible.GetValue(paneRcw, null).ToString() }, { "deleted", "True" }
+                    };
+                    File.WriteAllText(resultPath, Serializer.Serialize(response));
+                    Console.WriteLine("PASS: PIA CreateCTP and pane Title/Width/Visible/Delete calls completed through RCWs.");
+                }
+                finally
+                {
+                    if (paneQuery != IntPtr.Zero) Marshal.Release(paneQuery);
+                    Marshal.Release(paneUnknown);
+                }
+            }
+            finally
+            {
+                if (marshaledFactory != IntPtr.Zero) Marshal.Release(marshaledFactory);
+                Marshal.ReleaseComObject(stream);
+            }
+        }
+        finally { if (memory != IntPtr.Zero) Marshal.FreeHGlobal(memory); }
+        return 0;
+    }
     private static IntPtr Slot(IntPtr ptr, int index)
     {
         return Marshal.ReadIntPtr(Marshal.ReadIntPtr(ptr), index * IntPtr.Size);
@@ -395,18 +658,6 @@ public static class Probe
         Require(!(bool)busy.GetValue(pane), "history pane async operation completed");
     }
 
-    private static void WaitForTaskWithMessagePump(Task task)
-    {
-        var limit = DateTime.UtcNow.AddSeconds(20);
-        while (!task.IsCompleted && DateTime.UtcNow < limit)
-        {
-            System.Windows.Forms.Application.DoEvents();
-            Thread.Sleep(10);
-        }
-        Require(task.IsCompleted, "asynchronous test task completed");
-        task.GetAwaiter().GetResult();
-    }
-
     private static void RequireCall(FakeCoreCall call, string command, string path)
     {
         Require(call.Args.Length >= 2 && call.Args[0] == command && call.Args[1] == path,
@@ -508,8 +759,13 @@ public static class Probe
                 message.Text = "synthetic offline commit";
                 application.ActiveWindow = factory.Panes[0].Window;
                 application.ActiveWorkbook = new ProbeWorkbook { FullName = savedPath, Saved = false };
-                var refresh = paneType.GetMethod("RefreshAsync", BindingFlags.Instance | BindingFlags.NonPublic);
-                WaitForTaskWithMessagePump((Task)refresh.Invoke(factory.Panes[0].ContentControl, new object[] { true }));
+                factory.Panes[0].OwnerForm.Activate();
+                System.Windows.Forms.Application.DoEvents();
+                Require(factory.Panes[0].OwnerForm.Visible && message.Visible, "unsaved-submit test pane is visible");
+                var commitButton = (System.Windows.Forms.Button)paneType.GetField("commit", BindingFlags.Instance | BindingFlags.NonPublic)
+                    .GetValue(factory.Panes[0].ContentControl);
+                Require(commitButton.Visible && commitButton.Enabled, "unsaved-submit internal commit button ready");
+                commitButton.PerformClick();
                 WaitForPaneIdle(factory.Panes[0].ContentControl);
                 calls = ReadCoreCalls();
                 Require(calls.Count == 6, "unsaved workbook invoked fake Core status/commit");
@@ -518,7 +774,8 @@ public static class Probe
                 Console.WriteLine("PASS: unsaved synthetic workbook was rejected before any additional fake Core status/commit call.");
 
                 application.ActiveWorkbook = new ProbeWorkbook { FullName = savedPath, Saved = true };
-                WaitForTaskWithMessagePump((Task)refresh.Invoke(factory.Panes[0].ContentControl, new object[] { true }));
+                Require(factory.Panes[0].OwnerForm.Visible && commitButton.Enabled, "saved-submit test pane is visible and enabled");
+                commitButton.PerformClick();
                 calls = WaitForCoreCalls(10);
                 WaitForPaneIdle(factory.Panes[0].ContentControl);
                 RequireCall(calls[6], "status", savedPath);
@@ -528,7 +785,7 @@ public static class Probe
                 Require(Array.IndexOf(calls[7].Args, "synthetic offline commit") > 0 &&
                     Array.IndexOf(calls[7].Args, "head-saved") > 0,
                     "saved synthetic workbook commit message/expected-head identity");
-                Console.WriteLine("PASS: saved synthetic workbook used the exact expected identity and status/commit/status/log order; calls=10.");
+                Console.WriteLine("PASS: visible HistoryPaneControl commit Button.PerformClick triggered status/commit/status/log; calls=10.");
             }
             finally { Marshal.Release(callback); }
         }
@@ -537,6 +794,7 @@ public static class Probe
         {
             ((IDisposable)pane.ContentControl).Dispose();
             pane.Delete();
+            pane.OwnerForm.Dispose();
         }
         Environment.SetEnvironmentVariable("OFFICEGIT_BIN", null);
         Environment.SetEnvironmentVariable("OFFICEGIT_FAKE_LOG", null);
@@ -594,6 +852,9 @@ public static class Probe
         workbookStateType = addin.GetType("OfficeGit.ExcelAddin.WorkbookState", true);
         var paneType = addin.GetType("OfficeGit.ExcelAddin.HistoryPaneControl", true);
         var pane = Activator.CreateInstance(paneType, true);
+        var form = new Form { Text = "离线合成提交测试", Width = 460, Height = 360, ShowInTaskbar = false };
+        form.Controls.Add((Control)pane);
+        form.Show();
         var readerType = typeof(Func<>).MakeGenericType(workbookStateType);
         var stateFactory = Expression.Lambda(readerType, Expression.Convert(
             Expression.Call(typeof(Probe).GetMethod("CreateUnsavedWorkbookState", BindingFlags.Static | BindingFlags.NonPublic)),
@@ -601,13 +862,19 @@ public static class Probe
         paneType.GetMethod("Bind", BindingFlags.Instance | BindingFlags.NonPublic).Invoke(pane, new[] { stateFactory });
         paneType.GetField("displayedPath", BindingFlags.Instance | BindingFlags.NonPublic)
             .SetValue(pane, @"C:\probe\unsaved.xlsx");
-        ((Task)paneType.GetMethod("RefreshAsync", BindingFlags.Instance | BindingFlags.NonPublic)
-            .Invoke(pane, new object[] { true })).GetAwaiter().GetResult();
+        paneType.GetField("tracked", BindingFlags.Instance | BindingFlags.NonPublic).SetValue(pane, true);
+        var commitButton = (System.Windows.Forms.Button)paneType.GetField("commit", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(pane);
+        commitButton.Enabled = true;
+        System.Windows.Forms.Application.DoEvents();
+        Require(form.Visible && commitButton.Visible && commitButton.Enabled, "unsaved rejection pane and button visible");
+        commitButton.PerformClick();
+        WaitForPaneIdle(pane);
         var state = (System.Windows.Forms.Label)paneType.GetField("state", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(pane);
         Require(state.Text.IndexOf("请先在 Excel 中保存工作簿", StringComparison.Ordinal) >= 0,
             "unsaved workbook commit guard");
-        Console.WriteLine("PASS: unsaved workbook rejected before OfficeGit status or commit calls.");
+        Console.WriteLine("PASS: visible unsaved synthetic pane Button.PerformClick rejected submit before OfficeGit calls.");
         ((IDisposable)pane).Dispose();
+        form.Dispose();
     }
 
     [STAThread]
@@ -615,6 +882,8 @@ public static class Probe
     {
         try
         {
+            if (args.Length == 4 && args[0] == "pia-factory")
+                return RunPiaFactoryClient(args[1], args[2], args[3]);
             if (args.Length != 0 && (args[0] == "status" || args[0] == "log" || args[0] == "commit"))
                 return RunFakeCore(args);
             Require(args.Length == 3, "Usage: Probe.exe Extensibility.dll office.dll OfficeGit.ExcelAddin.dll");
@@ -629,6 +898,7 @@ public static class Probe
             foreach (var type in new[] { ribbon, consumer, pia("ICTPFactory"), pia("_CustomTaskPane") })
                 CheckContract(type, local(type.Name));
             CheckDispatch(Activator.CreateInstance(local("Connect")), lifecycle, ribbon, consumer);
+            CheckPiaFactoryPane(office);
             CheckOfflineHost(Path.GetFullPath(Environment.GetCommandLineArgs()[0]), addin);
             Console.WriteLine("PASS: COM ABI and Ribbon DISPIDs OnCommit=1, OnHistory=2, OnRefresh=3 (no Excel host).");
             return 0;

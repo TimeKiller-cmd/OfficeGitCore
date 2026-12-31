@@ -17,7 +17,9 @@ if ($LASTEXITCODE -ne 0) { throw "编译失败：$LASTEXITCODE" }
 
 ## 离线 COM 验证
 
-离线测试对照本机互操作程序集检查 COM IID、方法顺序、参数/返回封送和 DISPID。纯模拟宿主以 x86/x64 探针进程和合成工作簿运行：通过 IDispatch::Invoke 调用三条 Ribbon 回调，使用模拟 CTP 工厂/窗格验证 ProgID、标题、父窗口、宽度、显示状态、同窗口复用及跨窗口隔离；本地 fake Core 可执行文件记录 JSON 协议下的 status、log、commit 调用。探针检查未保存身份不触发 Core 查询/提交，以及已保存身份、提交说明、预期 head 和 status→commit→status→log 次序。状态及 WinForms continuation 在 STA 测试中由 Application.DoEvents 泵送，不改生产同步路径。
+离线测试对照本机互操作程序集检查 COM IID、方法顺序、参数/返回封送和 DISPID。x86/x64 探针各运行纯模拟 COM 宿主：三条 Ribbon 回调均经 IDispatch::Invoke 调用；独立模拟 COM 子进程反序列化非空工厂的标准 COM stream，使用 PIA RCW 调用 ICTPFactory.CreateCTP，随后 QI 官方 pane IID 并以 PIA RCW 调用 Title、Width、Visible 和 Delete。父 STA 用 CoWaitForMultipleHandles(COM call dispatch) 等待客户端，处理回调到模拟宿主的 COM RPC。
+
+工作簿提交负例与正例则在可见的离线 WinForms 窗体里调用真实提交按钮的 Button.PerformClick；确认未保存状态不增加 fake Core 调用，已保存状态按 status→commit→status→log 传递合成路径、说明和预期 head。窗口复用及隔离仍经三条 Ribbon Invoke 回归核对。以上只验证合成 COM 对象和合成工作簿，不代表 Office 实际 RCW 或 Excel 宿主行为。
 
 在本目录编译加载项后，使用本机的 Microsoft `Extensibility.dll` 和 Office PIA `office.dll` 运行探针。两者只供验证，加载项本身不引用它们。以下路径以本机全局程序集缓存中的 Office PIA 15.0 为例：
 
@@ -41,7 +43,7 @@ foreach ($arch in @('x86', 'x64')) {
 }
 ~~~
 
-探针输出包括每次 IDispatch::Invoke 的 DISPID、参数数和 HRESULT；每次执行的合成 Core JSONL 记录与探针 EXE 一并放入隔离证据目录。探针不会注册加载项、启动 Excel 或使用真实工作簿。Office 实际 ICTPFactory 实例传入、Ribbon 按钮点击和真实任务窗格创建仍缺测，不得据此声称真实 Excel 宿主验收通过。
+探针输出包括每次 IDispatch::Invoke 的 DISPID、参数数和 HRESULT，以及 factory/pane 官方 IID 的成功/拒绝 QI HRESULT；COM stream 与正式调用记录、合成 Core JSONL 及探针 EXE 均放入隔离证据目录。探针不注册加载项、不启动 Excel、不打开真实工作簿。真实 Office 对象传入、真实 Ribbon 点击和 Excel pane 创建仍缺测，不得据此声称 Excel 宿主验收通过。
 
 ## 手动注册与注销
 
