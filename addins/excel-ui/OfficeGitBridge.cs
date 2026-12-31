@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 
@@ -10,6 +11,8 @@ namespace OfficeGit.ExcelAddin
 {
     internal sealed class OfficeGitBridge
     {
+        private static int processLogSequence;
+
         internal Task<Dictionary<string, object>> StatusAsync(string path)
         {
             return RunAsync("status", path);
@@ -55,16 +58,24 @@ namespace OfficeGit.ExcelAddin
                     string tracePath = Environment.GetEnvironmentVariable("OFFICEGIT_PROCESS_LOG");
                     if (!string.IsNullOrEmpty(tracePath))
                     {
+                        Directory.CreateDirectory(tracePath);
+                        int sequence = Interlocked.Increment(ref processLogSequence);
                         var trace = new Dictionary<string, object>
                         {
                             { "Args", args.ToArray() },
+                            { "ProcessId", process.Id },
+                            { "Sequence", sequence },
                             { "ExitCode", process.ExitCode },
                             { "Stdout", output },
                             { "Stderr", diagnostic }
                         };
-                        File.AppendAllText(tracePath,
-                            new JavaScriptSerializer { MaxJsonLength = 32 * 1024 * 1024 }.Serialize(trace) + Environment.NewLine,
+                        string record = Path.Combine(tracePath,
+                            "officegit-child-" + sequence.ToString("D6") + "-" + process.Id + ".json");
+                        string temporary = record + ".tmp";
+                        File.WriteAllText(temporary,
+                            new JavaScriptSerializer { MaxJsonLength = 32 * 1024 * 1024 }.Serialize(trace),
                             new UTF8Encoding(false));
+                        File.Move(temporary, record);
                     }
                     return Parse(output, diagnostic, process.ExitCode);
                 }

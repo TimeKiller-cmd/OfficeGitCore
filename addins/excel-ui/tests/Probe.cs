@@ -171,9 +171,18 @@ public static class Probe
     private sealed class FakeCoreCall
     {
         public string[] Args { get; set; }
+        public int ProcessId { get; set; }
+        public int Sequence { get; set; }
         public string Stdout { get; set; }
         public string Stderr { get; set; }
         public int ExitCode { get; set; }
+    }
+
+    private sealed class FakeCoreStartup
+    {
+        public int ProcessId { get; set; }
+        public bool Is64Bit { get; set; }
+        public string[] Args { get; set; }
     }
 
     [DllImport("ole32.dll")]
@@ -628,29 +637,40 @@ public static class Probe
 
     private static List<FakeCoreCall> ReadCoreCalls()
     {
-        var calls = new List<FakeCoreCall>();
-        if (!File.Exists(coreLogPath)) return calls;
-        foreach (string line in File.ReadAllLines(coreLogPath))
-            calls.Add(Serializer.Deserialize<FakeCoreCall>(line));
-        return calls;
+        var childCalls = ReadCoreCallsFrom(coreLogPath);
+        var bridgeCalls = ReadBridgeCalls();
+        if (bridgeCalls.Count == 0) return childCalls;
+        var byProcessId = childCalls.ToDictionary(call => call.ProcessId);
+        return bridgeCalls.Where(call => byProcessId.ContainsKey(call.ProcessId))
+            .Select(call => byProcessId[call.ProcessId]).ToList();
     }
 
     private static List<FakeCoreCall> ReadBridgeCalls()
     {
         var calls = new List<FakeCoreCall>();
-        if (!File.Exists(bridgeLogPath)) return calls;
-        foreach (string line in File.ReadAllLines(bridgeLogPath))
-            calls.Add(Serializer.Deserialize<FakeCoreCall>(line));
-        return calls;
+        if (!Directory.Exists(bridgeLogPath)) return calls;
+        foreach (string record in Directory.GetFiles(bridgeLogPath, "*.json"))
+            calls.Add(Serializer.Deserialize<FakeCoreCall>(File.ReadAllText(record)));
+        return calls.OrderBy(call => call.Sequence).ToList();
     }
 
     private static List<FakeCoreCall> ReadCoreCallsFrom(string path)
     {
         var calls = new List<FakeCoreCall>();
-        if (!File.Exists(path)) return calls;
-        foreach (string line in File.ReadAllLines(path))
-            calls.Add(Serializer.Deserialize<FakeCoreCall>(line));
+        if (!Directory.Exists(path)) return calls;
+        foreach (string record in Directory.GetFiles(path, "*.json"))
+            calls.Add(Serializer.Deserialize<FakeCoreCall>(File.ReadAllText(record)));
         return calls;
+    }
+
+    private static void WriteFakeCoreRecord(string directory, FakeCoreCall call)
+    {
+        Directory.CreateDirectory(directory);
+        string name = "fake-core-" + call.ProcessId + "-" + Guid.NewGuid().ToString("N") + ".json";
+        string completed = Path.Combine(directory, name);
+        string temporary = completed + ".tmp";
+        File.WriteAllText(temporary, Serializer.Serialize(call), new UTF8Encoding(false));
+        File.Move(temporary, completed);
     }
 
     private static List<FakeCoreCall> WaitForCoreCalls(int count)
@@ -722,14 +742,21 @@ public static class Probe
             "fake Core vs OfficeGitBridge child output mismatch for " + command + " " + path +
             " | fake exit=" + fake.ExitCode + " bridge exit=" + bridge.ExitCode +
             " | fake stderr=" + fake.Stderr + " bridge stderr=" + bridge.Stderr +
+            " | fake pid=" + fake.ProcessId + " bridge pid=" + bridge.ProcessId +
             " | fake stdout=" + fake.Stdout + " bridge stdout=" + bridge.Stdout);
+        Require(fake.ProcessId == bridge.ProcessId, "fake child PID correlation");
     }
 
     private static void CheckOfflineHost(string probeExe, Assembly addin)
     {
         string scenario = Path.Combine(Path.GetDirectoryName(probeExe), "ctpfactory-scenario-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(scenario);
-        coreLogPath = Path.Combine(scenario, "fake-core.jsonl");
+        coreLogPath = Path.Combine(scenario, "fake-core-records");
+        Directory.CreateDirectory(coreLogPath);
+        string startupDirectory = Path.Combine(scenario, "fake-core-startup");
+        Directory.CreateDirectory(startupDirectory);
+        Environment.SetEnvironmentVariable("OFFICEGIT_FAKE_STARTUP_DIR", startupDirectory);
+        int expectedProcessStarts = 0;
         string savedPath = Path.Combine(scenario, "synthetic workspace", "saved identity.xlsx");
         string otherPath = Path.Combine(scenario, "synthetic workspace", "second identity.xlsx");
         string workspace = Path.GetDirectoryName(savedPath);
@@ -737,8 +764,9 @@ public static class Probe
         File.WriteAllText(savedPath, "synthetic offline workbook one");
         File.WriteAllText(otherPath, "synthetic offline workbook two");
         Environment.SetEnvironmentVariable("OFFICEGIT_BIN", probeExe);
-        string directLog = Path.Combine(scenario, "fake-core-direct.jsonl");
-        string directBridgeLog = Path.Combine(scenario, "fake-core-direct-process.jsonl");
+        string directLog = Path.Combine(scenario, "fake-core-direct-records");
+        Directory.CreateDirectory(directLog);
+        string directBridgeLog = Path.Combine(scenario, "fake-core-direct-process-records");
         Environment.SetEnvironmentVariable("OFFICEGIT_FAKE_LOG", directLog);
         bridgeLogPath = directBridgeLog;
         Environment.SetEnvironmentVariable("OFFICEGIT_PROCESS_LOG", directBridgeLog);
@@ -748,13 +776,13 @@ public static class Probe
             BindingFlags.Instance | BindingFlags.NonPublic).Invoke(bridge, new object[] { savedPath })).GetAwaiter().GetResult();
         Require(directStatus["documentId"].ToString() == "document-saved", "fake Core bridge status response");
         Require(ReadCoreCalls().Count == 0, "fake Core logging isolation");
-        Require(File.Exists(directLog), "fake Core direct execution log");
         Require(ReadCoreCallsFrom(directLog).Count == 1 && ReadBridgeCalls().Count == 1,
             "direct fake Core child/process stdout-stderr-exit logs");
         RequireMatchingCoreCall(ReadCoreCallsFrom(directLog)[0], ReadBridgeCalls()[0], "status", savedPath);
+        expectedProcessStarts++;
         Console.WriteLine("PASS: production OfficeGitBridge launched the local fake Core and parsed synthetic status JSON.");
         Environment.SetEnvironmentVariable("OFFICEGIT_FAKE_LOG", coreLogPath);
-        bridgeLogPath = Path.Combine(scenario, "fake-core-process.jsonl");
+        bridgeLogPath = Path.Combine(scenario, "fake-core-process-records");
         Environment.SetEnvironmentVariable("OFFICEGIT_PROCESS_LOG", bridgeLogPath);
 
         var application = new ProbeApplication
@@ -787,6 +815,8 @@ public static class Probe
                     foreach (var call in ReadBridgeCalls())
                         Console.WriteLine("OfficeGitBridge child command={0} exitCode={1} stdout=[{2}] stderr=[{3}]",
                             string.Join(" ", call.Args), call.ExitCode, call.Stdout, call.Stderr);
+                    foreach (string startup in Directory.GetFiles(startupDirectory, "*.json"))
+                        Console.WriteLine("fake Core startup {0}: {1}", Path.GetFileName(startup), File.ReadAllText(startup));
                     throw;
                 }
                 WaitForPaneIdle(factory.Panes[0].ContentControl);
@@ -861,6 +891,7 @@ public static class Probe
                 Require(Array.IndexOf(calls[7].Args, "synthetic offline commit") > 0 &&
                     Array.IndexOf(calls[7].Args, "head-saved") > 0,
                     "saved synthetic workbook commit message/expected-head identity");
+                expectedProcessStarts += bridgeCalls.Count;
                 Console.WriteLine("PASS: visible HistoryPaneControl commit Button.PerformClick triggered status/commit/status/log; calls=10.");
             }
             finally { Marshal.Release(callback); }
@@ -875,6 +906,18 @@ public static class Probe
         Environment.SetEnvironmentVariable("OFFICEGIT_BIN", null);
         Environment.SetEnvironmentVariable("OFFICEGIT_FAKE_LOG", null);
         Environment.SetEnvironmentVariable("OFFICEGIT_PROCESS_LOG", null);
+        Environment.SetEnvironmentVariable("OFFICEGIT_FAKE_STARTUP_DIR", null);
+        var starts = Directory.GetFiles(startupDirectory, "*.json");
+        Require(starts.Length == expectedProcessStarts,
+            "fake Core startup record count: expected=" + expectedProcessStarts + " actual=" + starts.Length);
+        var pids = new HashSet<int>();
+        foreach (string startup in starts)
+        {
+            var record = Serializer.Deserialize<FakeCoreStartup>(File.ReadAllText(startup));
+            Require(pids.Add(record.ProcessId), "duplicate fake Core PID startup log");
+            Require(record.Is64Bit == Environment.Is64BitProcess, "fake Core child architecture differs from Probe");
+        }
+        Console.WriteLine("PASS: captured {0} fake Core child startup records with unique PIDs and matching bitness.", starts.Length);
     }
 
     private static int RunFakeCore(string[] args)
@@ -896,7 +939,8 @@ public static class Probe
         {
             exitCode = 2;
             var failed = new FakeCoreCall { Args = args, Stdout = "", Stderr = "unsupported fake Core command", ExitCode = exitCode };
-            File.AppendAllText(log, Serializer.Serialize(failed) + Environment.NewLine, new UTF8Encoding(false));
+            failed.ProcessId = Process.GetCurrentProcess().Id;
+            WriteFakeCoreRecord(log, failed);
             Console.Error.WriteLine(failed.Stderr);
             return exitCode;
         }
@@ -904,8 +948,15 @@ public static class Probe
         {
             { "v", 1 }, { "ok", true }, { "data", data }
         }) + Environment.NewLine;
-        var call = new FakeCoreCall { Args = args, Stdout = stdout, Stderr = "", ExitCode = exitCode };
-        File.AppendAllText(log, Serializer.Serialize(call) + Environment.NewLine, new UTF8Encoding(false));
+        var call = new FakeCoreCall
+        {
+            Args = args,
+            ProcessId = Process.GetCurrentProcess().Id,
+            Stdout = stdout,
+            Stderr = "",
+            ExitCode = exitCode
+        };
+        WriteFakeCoreRecord(log, call);
         Console.Write(stdout);
         return exitCode;
     }
@@ -969,6 +1020,19 @@ public static class Probe
     {
         try
         {
+            string startupDirectory = Environment.GetEnvironmentVariable("OFFICEGIT_FAKE_STARTUP_DIR");
+            if (!string.IsNullOrEmpty(startupDirectory))
+            {
+                int processId = Process.GetCurrentProcess().Id;
+                var startup = new FakeCoreStartup
+                {
+                    ProcessId = processId,
+                    Is64Bit = Environment.Is64BitProcess,
+                    Args = args
+                };
+                File.WriteAllText(Path.Combine(startupDirectory, processId.ToString() + ".json"),
+                    Serializer.Serialize(startup), new UTF8Encoding(false));
+            }
             if (args.Length == 4 && args[0] == "pia-factory")
                 return RunPiaFactoryClient(args[1], args[2], args[3]);
             if (args.Length != 0 && (args[0] == "status" || args[0] == "log" || args[0] == "commit"))
@@ -986,9 +1050,10 @@ public static class Probe
                 CheckContract(type, local(type.Name));
             CheckDispatch(Activator.CreateInstance(local("Connect")), lifecycle, ribbon, consumer);
             CheckPiaFactoryPane(office);
-            for (int run = 1; run <= 3; run++)
+            int runCount = Environment.Is64BitProcess ? 10 : 3;
+            for (int run = 1; run <= runCount; run++)
             {
-                Console.WriteLine("Offline callback/PerformClick run {0}/3.", run);
+                Console.WriteLine("Offline callback/PerformClick run {0}/{1}.", run, runCount);
                 CheckOfflineHost(Path.GetFullPath(Environment.GetCommandLineArgs()[0]), addin);
             }
             Console.WriteLine("PASS: COM ABI and Ribbon DISPIDs OnCommit=1, OnHistory=2, OnRefresh=3 (no Excel host).");
