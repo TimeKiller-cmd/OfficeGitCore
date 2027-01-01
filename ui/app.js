@@ -2,9 +2,6 @@
 
 const $ = id => document.getElementById(id);
 const params = new URLSearchParams(location.search);
-const embedded = params.get('embed') === 'pane';
-const requestedPath = params.get('path') || '';
-document.body.classList.toggle('embed', embedded);
 const state = { loading: true, busy: false, error: '', path: '', documents: [], branches: [], revisions: [], checked: new Set(), generation: 0 };
 let token = '';
 let toastTimer;
@@ -14,14 +11,9 @@ const icon = name => '<svg class="ico" aria-hidden="true"><use href="#i-' + name
 const escape = value => String(value ?? '').replace(/[&<>"']/g, char => ({'&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'}[char]));
 const label = value => typeof value === 'string' ? value : JSON.stringify(value) ?? '—';
 const fileName = path => path.split(/[\\/]/).pop();
-const cleanPath = path => String(path || '').replace(/^\\\\\?\\/, '');
-const hostMeta = path => {
-  const ext = (String(path || '').split('.').pop() || '').toLowerCase();
-  if (ext === 'docx' || ext === 'doc') return { mark: 'W', color: '#185ABD' };
-  if (ext === 'pptx' || ext === 'ppt') return { mark: 'P', color: '#C43E1C' };
-  if (ext === 'vsdx' || ext === 'vsd') return { mark: 'V', color: '#3955A3' };
-  return { mark: 'X', color: '#107C41' };
-};
+const cleanPath = path => String(path || '').replace(/^\\\\\\?\\UNC\\/i, '\\\\').replace(/^\\\\\?\\/, '');
+const requestedPath = cleanPath(params.get('path'));
+const locked = params.has('path');
 const selected = () => state.revisions.find(revision => revision.rev_id === state.selected);
 const dirty = () => ['modified', 'dirty', 'uncommitted', 'untracked'].includes(state.status?.diskState) || state.status?.dirty === true;
 const head = () => state.status?.head ?? null;
@@ -77,13 +69,13 @@ async function refresh(preferred = state.path) {
     state.workspace = health.workspace;
     const documents = Array.isArray(response) ? response : response.documents;
     if (!Array.isArray(documents) || documents.some(doc => typeof doc?.path !== 'string')) throw new Error('后端返回的文档列表格式不正确。');
-    state.documents = documents;
-    const target = preferred || requestedPath;
-    const normalized = path => path.replace(/\\/g, '/').toLowerCase();
+    state.documents = documents.map(doc => ({...doc, path: cleanPath(doc.path)}));
+    const target = locked ? requestedPath : preferred;
+    const normalized = path => cleanPath(path).replace(/\\/g, '/').toLowerCase();
     const workspace = normalized(state.workspace || '').replace(/\/$/, '');
     const resolved = path => /^[a-z]:\/|^\//.test(normalized(path)) ? normalized(path) : workspace + '/' + normalized(path);
     const match = target && state.documents.find(doc => resolved(doc.path) === resolved(target));
-    const path = match?.path || (embedded && target ? '' : state.documents[0]?.path || '');
+    const path = match?.path || (locked ? '' : state.documents[0]?.path || '');
     if (state.path !== path) resetHistory();
     state.path = path;
     state.status = null;
@@ -117,31 +109,19 @@ async function refresh(preferred = state.path) {
 
 function option(value, text = value) { return '<option value="' + escape(value) + '">' + escape(text) + '</option>'; }
 const actionButton = (action, text, glyph, extra = '') => '<button type="button" data-action="' + action + '" ' + extra + '>' + (glyph ? icon(glyph) : '') + '<span>' + escape(text) + '</span></button>';
-const groups = [
-  ['提交与审阅', [['提交版本','compose','commit'], ['刷新提交图','refresh','refresh'], ['对比最新提交','compare-latest','compare']]],
-  ['分支', [['新建','new-branch','graph'], ['切换','switch-branch','graph'], ['删除','delete-branch','close']]],
-  ['历史旧版', [['预览','preview','eye'], ['另存','save-copy','file'], ['恢复','restore','refresh']]],
-  ['项目管理', [['登记文档','add','file'], ['项目概览','project','graph']]],
-  ['远程协作', [['关联','associate','cloud'], ['推送','push','cloud'], ['拉取','pull','cloud']]],
-  ['设置', [['连接设置','settings','filter']]]
-];
-$('ribbon').innerHTML = groups.map(([name, items]) => '<section class="ribbon-group"><div class="ribbon-actions">' + items.map(([title, action, glyph]) => actionButton(action, title, glyph, 'class="ribbon-button' + (action === 'compose' ? ' key' : '') + '"')).join('') + '</div><span class="ribbon-label">' + name + '</span></section>').join('');
 
 function render() {
   const path = state.path;
-  const host = hostMeta(path);
-  const appMark = document.querySelector('.app-mark');
-  if (appMark) appMark.textContent = host.mark;
-  document.documentElement.style.setProperty('--host-color', host.color);
-  const statusText = state.loading ? '正在加载工作区…' : state.error ? '后端错误：' + state.error : !path ? '请登记或选择一份 Office 文档。' : !head() ? '尚无提交，请提交初始版本。' : dirty() ? '有未提交改动' : state.status.diskState === 'clean' ? '与最新提交一致' : '磁盘状态：' + label(state.status.diskState);
-  $('titleFile').textContent = path ? fileName(path) : 'OfficeGit';
+  const statusText = state.loading ? '正在加载工作区…' : state.error ? '后端错误：' + state.error : !path ? (locked ? '当前宿主文档尚未登记。' : '请登记或选择一份 Office 文档。') : !head() ? '尚无提交，请提交初始版本。' : dirty() ? '有未提交改动' : state.status.diskState === 'clean' ? '与最新提交一致' : '磁盘状态：' + label(state.status.diskState);
   $('repoState').textContent = state.loading ? '连接中' : state.error ? '异常' : '本地仓库';
   $('statusText').textContent = statusText;
   $('commitStatus').classList.toggle('is-clean', !state.loading && !state.error && !!path && state.status.diskState === 'clean');
-  $('paneFile').innerHTML = option('', '选择文档') + state.documents.map(doc => option(doc.path, fileName(doc.path))).join('');
-  $('paneFile').value = path;
-  $('paneFile').title = path;
-  $('paneFile').disabled = state.loading || state.busy || !state.documents.length;
+  const displayedPath = path || requestedPath;
+  $('paneFile').innerHTML = locked ? option(displayedPath, fileName(displayedPath) || '当前宿主文档') : option('', '选择文档') + state.documents.map(doc => option(doc.path, fileName(doc.path))).join('');
+  $('paneFile').value = displayedPath;
+  $('paneFile').title = displayedPath;
+  $('paneFile').disabled = locked || state.loading || state.busy || !state.documents.length;
+  $('paneFile').setAttribute('aria-label', locked ? '当前宿主文档（已锁定）' : '切换文档');
   $('activeBranch').innerHTML = state.branches.map(item => option(item.name)).join('');
   $('activeBranch').value = currentBranch();
   $('activeBranch').disabled = state.loading || state.busy || !!state.error || !state.branches.length;
@@ -155,9 +135,6 @@ function render() {
   $('remoteDetail').textContent = remote || '选择本机同步目录';
   $('remoteDetail').title = remote || '';
   $('remoteButton').textContent = remote ? '更改' : '关联';
-  $('canvasKind').textContent = '工作区 · 文档与语义差异';
-  $('canvasFoot').textContent = cleanPath(state.workspace) || statusText;
-  $('canvas').innerHTML = '<div class="workspace-panel"><h2>工作区文档</h2><div class="workspace-docs">' + state.documents.map(doc => actionButton('choose-doc', fileName(doc.path), 'file', 'class="pill tonal" data-id="' + escape(doc.path) + '" aria-pressed="' + (doc.path === path) + '"')).join('') + '</div><div id="canvasDiff">' + escape(statusText) + '</div></div>';
   renderWorking();
   renderHistory();
 }
@@ -282,18 +259,21 @@ function drawGraph() {
 }
 new ResizeObserver(drawGraph).observe($('commitList'));
 
-function updateControls() {
+function actionAvailability() {
   const ready = !state.loading && !state.busy && !state.error;
   const doc = ready && !!state.path;
   const revision = doc && !!selected();
-  const rules = {
-    refresh: !state.loading && !state.busy, add: ready, compose: doc && state.status?.diskState !== 'missing' && (!head() || dirty()),
+  return {
+    refresh: !state.loading && !state.busy, add: ready && (!locked || (!!requestedPath && !state.path)), compose: doc && state.status?.diskState !== 'missing' && (!head() || dirty()),
     'compare-latest': doc && !!head(), 'compare-current': revision, preview: revision, restore: revision, 'save-copy': revision,
     'new-branch': doc && !!head(), 'switch-branch': doc && state.branches.length > 1, 'delete-branch': doc && removable().length > 0,
-    associate: doc, push: doc && !!state.status?.remoteUrl, pull: doc && !!state.status?.remoteUrl, project: ready,
-    'export-checked': doc && state.checked.size > 0, 'choose-doc': ready
+    associate: doc, push: doc && !!state.status?.remoteUrl, pull: doc && !!state.status?.remoteUrl, settings: !state.loading && !state.busy,
+    'export-checked': doc && state.checked.size > 0
   };
-  for (const [action, enabled] of Object.entries(rules)) {
+}
+
+function updateControls() {
+  for (const [action, enabled] of Object.entries(actionAvailability())) {
     for (const button of document.querySelectorAll('[data-action="' + action + '"]')) button.disabled = !enabled;
   }
 }
@@ -325,7 +305,7 @@ function dialog(title, body, confirmLabel, submit) {
   const confirmBtn = $('dialogConfirm');
   if (closedBox && confirmBtn) {
     confirmBtn.disabled = !closedBox.checked;
-    closedBox.addEventListener('change', () => { confirmBtn.disabled = !closedBox.checked; });
+    closedBox.addEventListener('change', () => { confirmBtn.disabled = state.busy || !closedBox.checked; });
   }
   if (!$('modal').open) $('modal').showModal();
   $('modalBody').querySelector('input,select')?.focus();
@@ -333,7 +313,7 @@ function dialog(title, body, confirmLabel, submit) {
 $('modalForm').addEventListener('submit', async event => {
   event.preventDefault();
   const handler = modalSubmit;
-  if (!handler || state.busy) return;
+  if (!handler || state.busy || $('hostClosed')?.checked === false) return;
   $('dialogConfirm').disabled = true;
   try {
     await handler();
@@ -341,7 +321,7 @@ $('modalForm').addEventListener('submit', async event => {
   } catch (error) {
     $('dialogError').textContent = error.message;
     $('dialogError').hidden = false;
-    if ($('dialogConfirm')) $('dialogConfirm').disabled = false;
+    if ($('dialogConfirm')) $('dialogConfirm').disabled = $('hostClosed')?.checked === false;
   }
 });
 $('modal').addEventListener('cancel', event => { if (state.busy) event.preventDefault(); });
@@ -352,11 +332,6 @@ const input = () => { const value = $('modalValue').value.trim(); if (!value) th
 const removable = () => state.branches.filter(branch => branch.name !== 'main' && branch.name !== currentBranch());
 const revisionSummary = revision => '<p class="modal-lead">' + escape(revision.message) + ' · ' + escape(revision.branch) + ' · ' + escape(revision.author) + ' · ' + escape(date(revision.timestamp)) + '</p>' + hash(revision);
 
-function showDiff(title, markup) {
-  if (embedded) dialog(title, markup);
-  else $('canvasDiff').innerHTML = '<h3>' + escape(title) + '</h3>' + markup;
-}
-
 async function compareWorking(revisionId) {
   const path = state.path;
   const generation = state.generation;
@@ -364,10 +339,10 @@ async function compareWorking(revisionId) {
     const status = await get('status', {path});
     if (!status.head || status.diskState !== 'clean') throw new Error('后端只能直接对比最新提交与当前稿。当前稿与分支最新提交一致时，才可用版本对比查看旧版与当前稿的差异。');
     const result = await get('diff', {path, from: revisionId, to: status.head});
-    if (generation === state.generation) showDiff('对比当前稿', diffMarkup(result));
+    if (generation === state.generation) dialog('对比当前稿', diffMarkup(result));
   } else {
     const result = await loadWorking();
-    if (generation === state.generation && result) showDiff('对比最新提交', diffMarkup(result));
+    if (generation === state.generation && result) dialog('对比最新提交', diffMarkup(result));
   }
 }
 
@@ -376,7 +351,7 @@ async function compareBatch() {
   if (picks.length !== 2) return;
   const generation = state.generation;
   const result = await get('diff', {path: state.path, from: picks[1].rev_id, to: picks[0].rev_id});
-  if (generation === state.generation) showDiff('对比所选 2 版', diffMarkup(result));
+  if (generation === state.generation) dialog('对比所选 2 版', diffMarkup(result));
 }
 
 async function expand(id) {
@@ -408,15 +383,17 @@ function exportRevision(revisions) {
   const path = state.path;
   dialog('导出旧版', (revisions.length === 1 ? revisionSummary(revisions[0]) : '<label class="field">选择要导出的版本<select id="exportRevision">' + revisions.map(revision => option(revision.rev_id, revision.message)).join('') + '</select></label>') + field('另存为：工作区相对路径或绝对路径'), '导出', async () => {
     const output = await mutate('export', {path, rev: $('exportRevision')?.value || revisions[0].rev_id, out: input()}, '', false);
-    notify('已导出：' + output.path);
+    notify('已导出：' + cleanPath(output.path));
   });
 }
 
-function switchBranch(name) {
+function switchBranch(name = '') {
   $('activeBranch').value = currentBranch();
-  if (!name || name === currentBranch()) return;
+  const choices = state.branches.filter(branch => branch.name !== currentBranch());
+  if (!choices.length) return;
   const path = state.path;
-  dialog('切换分支', '<p class="notice">切换到 ' + escape(name) + '。切换可能替换磁盘文档；后端会检查未提交改动。</p>' + closed, '确认切换', async () => { await mutate('branch/switch', {path, name, assumeClosed: $('hostClosed').checked}, '已切换分支。'); resetHistory(); render(); });
+  dialog('切换分支', '<p class="notice">切换可能替换磁盘文档；后端会检查未提交改动。</p><label class="field">目标分支<select id="modalValue">' + choices.map(branch => option(branch.name)).join('') + '</select></label>' + closed, '确认切换', async () => { await mutate('branch/switch', {path, name: input(), assumeClosed: $('hostClosed').checked}, '已切换分支。'); resetHistory(); render(); });
+  if (choices.some(branch => branch.name === name)) $('modalValue').value = name;
 }
 
 function remoteSync(route, title) {
@@ -427,17 +404,16 @@ function remoteSync(route, title) {
 const actions = {
   refresh: () => { resetHistory(); return refresh(); },
   add: () => dialog('登记新文档', field('Office 文档路径（工作区相对路径或绝对路径）', state.path ? '' : requestedPath), '登记文档', async () => {
-    const path = input();
+    const path = locked ? requestedPath : cleanPath(input());
     const result = await mutate('add', {path}, '文档已登记。', false);
     await refresh(result.path || path);
   }),
-  'choose-doc': path => refresh(path),
   compose: () => { $('composer').hidden = false; $('commitCta').setAttribute('aria-expanded', 'true'); $('commitMessage').focus(); },
   'cancel-compose': closeComposer,
   'compare-latest': () => compareWorking(head()),
   'compare-current': () => compareWorking(state.selected),
   'new-branch': () => dialog('新建本地分支', field('分支名称'), '创建', () => mutate('branch/create', {path: state.path, name: input()}, '分支已创建。')),
-  'switch-branch': () => $('activeBranch').focus(),
+  'switch-branch': switchBranch,
   'delete-branch': () => dialog('删除本地分支', '<p class="notice">只删除分支引用，不能删除 main 或当前分支。</p><label class="field">分支<select id="modalValue">' + removable().map(branch => option(branch.name)).join('') + '</select></label>', '删除分支', () => mutate('branch/delete', {path: state.path, name: input()}, '分支引用已删除。')),
   preview: async () => {
     const revision = selected();
@@ -457,7 +433,6 @@ const actions = {
   associate: () => dialog('关联远程仓库', field('本机同步目录', state.status?.remoteUrl || ''), '保存关联', () => mutate('remote/set', {path: state.path, url: input()}, '远程仓库已关联。')),
   push: () => remoteSync('push', '推送'),
   pull: () => remoteSync('pull', '拉取'),
-  project: () => dialog('工作区概览', '<p>' + escape(cleanPath(state.workspace)) + '</p><p>已登记 ' + state.documents.length + ' 份文档</p>'),
   settings: () => dialog('连接设置', '<p>当前工作区：' + escape(cleanPath(state.workspace) || '尚未连接') + '</p><p>连接配置由本机 OfficeGit 服务启动参数决定。</p>', '重新连接', () => refresh()),
   'select-commit': id => { state.selected = id; renderHistory(); },
   'expand-commit': expand,
@@ -465,9 +440,6 @@ const actions = {
   'clear-checks': () => { state.checked.clear(); renderHistory(); },
   filters: () => { $('extraFilters').hidden = !$('extraFilters').hidden; $('filterButton').setAttribute('aria-expanded', String(!$('extraFilters').hidden)); },
   'reset-filters': () => { $('branchFilter').value = ''; $('historySearch').value = ''; $('kindFilter').value = 'all'; renderHistory(); },
-  'pane-size': () => $('paneSize').setAttribute('aria-pressed', String($('pane').classList.toggle('is-expanded'))),
-  'close-pane': () => { $('pane').classList.add('is-closed'); $('workspaceReopen').classList.add('is-visible'); $('workspaceReopen').focus(); },
-  'open-pane': () => { $('pane').classList.remove('is-closed'); $('workspaceReopen').classList.remove('is-visible'); $('paneTitle').focus(); },
   'close-dialog': () => { if (!state.busy) $('modal').close(); }
 };
 
@@ -489,12 +461,28 @@ $('composer').addEventListener('submit', async event => {
   } finally { $('saveCommit').disabled = false; }
 });
 
+async function runAction(name, id) {
+  try { await actions[name](id); return true; }
+  catch (error) { notify(error.message); return false; }
+}
+
+const ribbonActions = new Set(['compose', 'refresh', 'compare-latest', 'new-branch', 'switch-branch', 'delete-branch', 'preview', 'save-copy', 'restore', 'associate', 'push', 'pull', 'settings']);
+window.officeGitRibbonAction = async actionName => {
+  if (!ribbonActions.has(actionName)) return false;
+  if (!actionAvailability()[actionName] || $('modal').open) {
+    notify($('modal').open ? '请先完成或关闭当前对话框。' : '当前状态下无法执行此操作。');
+    return false;
+  }
+  return runAction(actionName);
+};
+
 document.addEventListener('click', event => {
   const control = event.target.closest('[data-action]');
   if (!control || control.disabled) return;
-  Promise.resolve().then(() => actions[control.dataset.action]?.(control.dataset.id)).catch(error => notify(error.message));
+  if (!Object.hasOwn(actions, control.dataset.action) || actionAvailability()[control.dataset.action] === false) return;
+  void runAction(control.dataset.action, control.dataset.id);
 });
-$('paneFile').addEventListener('change', event => { if (event.target.value) void refresh(event.target.value); else event.target.value = state.path; });
+$('paneFile').addEventListener('change', event => { if (!locked && !event.target.disabled && event.target.value) void refresh(event.target.value); else event.target.value = state.path || requestedPath; });
 $('activeBranch').addEventListener('change', event => switchBranch(event.target.value));
 $('branchFilter').addEventListener('change', renderHistory);
 $('kindFilter').addEventListener('change', renderHistory);

@@ -8,6 +8,7 @@
 <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
+<main class="commit-pane" id="pane" aria-label="OfficeGit 提交图">
 <svg class="icon-sprite" width="0" height="0" aria-hidden="true" focusable="false">
   <symbol id="i-commit" viewBox="0 0 24 24"><path d="M6 3h8l4 4v6M6 3a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h5M14 3v5h4M8 11h6m-6 4h3m2 3 3 3 5-6"/></symbol>
   <symbol id="i-graph" viewBox="0 0 24 24"><circle cx="6" cy="5" r="2.4"/><circle cx="6" cy="19" r="2.4"/><circle cx="18" cy="6" r="2.4"/><path d="M6 7.5v9m12-8c0 5-3.5 5.5-7 5.5H6"/></symbol>
@@ -40,27 +41,10 @@
   <symbol id="i-file" viewBox="0 0 24 24"><path d="M6 3h8l4 4v14H6Zm8 0v5h4M9 12h6m-6 4h6"/></symbol>
   <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12 4 4 10-10"/></symbol>
 </svg>
-<header class="office-titlebar">
-  <div class="title-file"><span class="app-mark" id="hostMark" aria-hidden="true">X</span><strong class="ellipsis" id="titleFile"></strong></div>
-  <div></div>
-  <div class="title-end"><svg class="ico" aria-hidden="true"><use href="#i-check"/></svg><span>本地工作区</span></div>
-</header>
-<div class="office-tabs" aria-hidden="true"><span>文件</span><span>开始</span><span>插入</span><span>设计</span><span class="optional-tab">数据</span><span>审阅</span><span class="optional-tab">视图</span><span class="active-tab">OfficeGit</span></div>
-<section class="ribbon" id="ribbon" aria-label="OfficeGit 功能区"></section>
-<main class="workspace">
-  <section class="workbench" aria-label="工作区文档与语义差异">
-    <div class="canvas-toolbar"><svg class="ico" aria-hidden="true"><use href="#i-file"/></svg><span class="canvas-kind ellipsis" id="canvasKind"></span><button type="button" class="canvas-edit" data-action="add"><svg class="ico" aria-hidden="true"><use href="#i-edit"/></svg>登记文档</button></div>
-    <div class="canvas-stage" id="canvas"></div>
-    <div class="canvas-foot"><svg class="ico" aria-hidden="true"><use href="#i-check"/></svg><span class="ellipsis" id="canvasFoot"></span><span>100%</span></div>
-  </section>
-  <button type="button" class="workspace-reopen" id="workspaceReopen" data-action="open-pane"><svg class="ico" aria-hidden="true"><use href="#i-graph"/></svg>打开提交图</button>
-  <aside class="commit-pane" id="pane" aria-label="OfficeGit 提交图">
     <header class="pane-heading">
       <div class="pane-heading-left"><div class="pane-brand"><svg class="ico" aria-hidden="true"><use href="#i-graph"/></svg></div><h1 id="paneTitle" tabindex="-1">提交图</h1><span class="repo-chip"><i class="dot" aria-hidden="true"></i><span id="repoState">连接中</span></span></div>
       <div class="pane-tools">
         <button type="button" class="icon-button" id="refresh" data-action="refresh" title="刷新" aria-label="刷新"><svg class="ico" aria-hidden="true"><use href="#i-refresh"/></svg></button>
-        <button type="button" class="icon-button" id="paneSize" data-action="pane-size" title="展开窗格" aria-label="展开窗格" aria-pressed="false"><svg class="ico" aria-hidden="true"><use href="#i-expand"/></svg></button>
-        <button type="button" class="icon-button" data-action="close-pane" title="关闭窗格" aria-label="关闭窗格"><svg class="ico" aria-hidden="true"><use href="#i-close"/></svg></button>
       </div>
     </header>
     <div class="pane-scroll" id="paneScroll">
@@ -105,10 +89,9 @@
       </section>
     </div>
     <footer class="pane-footer"><button type="button" id="previewButton" data-action="preview"><svg class="ico" aria-hidden="true"><use href="#i-eye"/></svg>预览</button><button type="button" id="compareButton" data-action="compare-current"><svg class="ico" aria-hidden="true"><use href="#i-compare"/></svg>对比当前稿</button></footer>
-  </aside>
-</main>
 <dialog id="modal" aria-labelledby="modalTitle"><form id="modalForm"><header class="modal-heading"><h2 id="modalTitle"></h2><button type="button" class="icon-button" data-action="close-dialog" title="关闭对话框" aria-label="关闭对话框"><svg class="ico" aria-hidden="true"><use href="#i-close"/></svg></button></header><div class="modal-body" id="modalBody"></div><footer class="modal-footer" id="modalFooter"></footer></form></dialog>
 <div class="toast" id="toast" role="status" hidden></div>
+</main>
 <script src="/app.js" defer></script>
 </body>
 </html>

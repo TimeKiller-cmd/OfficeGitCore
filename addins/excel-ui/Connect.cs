@@ -2,7 +2,6 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Runtime.InteropServices;
-using System.Threading;
 using System.Windows.Forms;
 using Microsoft.CSharp.RuntimeBinder;
 
@@ -69,6 +68,8 @@ namespace OfficeGit.ExcelAddin
         [DispId(2)] void OnHistory([MarshalAs(UnmanagedType.IDispatch)] object control);
         [DispId(3)] void OnRefresh([MarshalAs(UnmanagedType.IDispatch)] object control);
         [DispId(4)] void OnOpenGraph([MarshalAs(UnmanagedType.IDispatch)] object control);
+        [DispId(5)] void OnRemote([MarshalAs(UnmanagedType.IDispatch)] object control);
+        [DispId(6)] void OnSettings([MarshalAs(UnmanagedType.IDispatch)] object control);
     }
 
     [ComVisible(true), Guid("F16353FF-8A03-4C21-A218-E010166DF78A"), ProgId("OfficeGit.ExcelAddin.Connect")]
@@ -79,7 +80,6 @@ namespace OfficeGit.ExcelAddin
         private readonly Dictionary<int, _CustomTaskPane> panes = new Dictionary<int, _CustomTaskPane>();
         private dynamic excel;
         private ICTPFactory factory;
-        private ServeHost serveHost;
 
         public void OnConnection(object application, ext_ConnectMode connectMode, object addInInst, ref Array custom) { excel = application; }
         public void OnDisconnection(ext_DisconnectMode removeMode, ref Array custom) { Disconnect(); }
@@ -100,79 +100,36 @@ namespace OfficeGit.ExcelAddin
   </group>
   <group id=""OfficeGitHistoryGroup"" label=""历史旧版"">
     <button id=""OfficeGitHistory"" label=""提交历史"" onAction=""OnHistory"" />
-    <button id=""OfficeGitGraph"" label=""在浏览器打开完整提交图"" onAction=""OnOpenGraph"" />
+    <button id=""OfficeGitGraph"" label=""完整提交图"" onAction=""OnOpenGraph"" />
   </group>
   <group id=""OfficeGitProjectGroup"" label=""项目管理"">
     <button id=""OfficeGitRefresh"" label=""刷新工作簿状态"" onAction=""OnRefresh"" />
   </group>
   <group id=""OfficeGitRemoteGroup"" label=""远程协作"">
-    <labelControl id=""OfficeGitRemoteInfo"" label=""请使用命令行"" />
+    <button id=""OfficeGitRemote"" label=""远程仓库"" onAction=""OnRemote"" />
   </group>
   <group id=""OfficeGitSettingsGroup"" label=""设置"">
-    <labelControl id=""OfficeGitSettingsInfo"" label=""通过 OFFICEGIT_BIN 配置"" />
+    <button id=""OfficeGitSettings"" label=""连接设置"" onAction=""OnSettings"" />
   </group>
   </tab>
 </tabs></ribbon></customUI>";
         }
 
-        public void OnCommit(object control) { ShowPane(true); }
-        public void OnHistory(object control) { ShowPane(false); }
-        public void OnRefresh(object control) { ShowPane(false); }
-        public void OnOpenGraph(object control)
+        public void OnCommit(object control) { ShowPane("commit"); }
+        public void OnHistory(object control)
         {
-            OpenGraph(() =>
-            {
-                if (excel == null) throw new InvalidOperationException("Excel 已断开。");
-                dynamic window = excel.ActiveWindow;
-                if (window == null) throw new InvalidOperationException("请先打开工作簿。");
-                return ReadWorkbook((int)window.Hwnd);
-            });
+            string action = "history";
+            try { if (control != null && ((dynamic)control).Id == "OfficeGitBranch") action = "branch"; }
+            catch (RuntimeBinderException) { }
+            catch (COMException) { }
+            ShowPane(action);
         }
+        public void OnRefresh(object control) { ShowPane("refresh"); }
+        public void OnOpenGraph(object control) { ShowPane("history"); }
+        public void OnRemote(object control) { ShowPane("remote"); }
+        public void OnSettings(object control) { ShowPane("settings"); }
 
-        private void OpenGraph(Func<WorkbookState> reader)
-        {
-            var previousContext = SynchronizationContext.Current;
-            if (!(previousContext is WindowsFormsSynchronizationContext))
-                SynchronizationContext.SetSynchronizationContext(new WindowsFormsSynchronizationContext());
-            try { OpenGraphAsync(reader); }
-            finally { SynchronizationContext.SetSynchronizationContext(previousContext); }
-        }
-
-        private async void OpenGraphAsync(Func<WorkbookState> reader)
-        {
-            ServeHost host = null;
-            try
-            {
-                var workbook = reader();
-                if (workbook.Path == null) throw new InvalidOperationException(workbook.Label);
-                string workspace = OfficeGitBridge.FindWorkspace(workbook.Path);
-                if (serveHost == null || !serveHost.IsRunning ||
-                    !string.Equals(serveHost.Workspace, workspace, StringComparison.OrdinalIgnoreCase))
-                {
-                    StopServeHost();
-                    serveHost = new ServeHost(workspace);
-                }
-                host = serveHost;
-                Uri url = await host.GetGraphUrlAsync(workbook.Path);
-                if (serveHost != host || !string.Equals(reader().Path, workbook.Path, StringComparison.OrdinalIgnoreCase)) return;
-                using (System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(url.AbsoluteUri) { UseShellExecute = true })) { }
-            }
-            catch (Exception error)
-            {
-                if (host != null && serveHost != host) return;
-                if (host != null) StopServeHost();
-                MessageBox.Show(error.Message, "OfficeGit", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-            }
-        }
-
-        private void StopServeHost()
-        {
-            var host = serveHost;
-            serveHost = null;
-            if (host != null) host.Dispose();
-        }
-
-        private async void ShowPane(bool focusMessage)
+        private void ShowPane(string action)
         {
             try
             {
@@ -190,15 +147,15 @@ namespace OfficeGit.ExcelAddin
                 if (pane == null)
                 {
                     pane = factory.CreateCTP(PaneProgId, "OfficeGit 提交历史", window);
-                    panes.Add(windowId, pane);
+                    pane.DockPosition = MsoCTPDockPosition.msoCTPDockPositionRight;
+                    pane.DockPositionRestrict = MsoCTPDockPositionRestrict.msoCTPDockPositionRestrictNoChange;
                     pane.Width = 410;
                     history = (HistoryPaneControl)pane.ContentControl;
+                    panes.Add(windowId, pane);
+                    history.Bind(() => ReadWorkbook(windowId));
                 }
-                history.Bind(() => ReadWorkbook(windowId));
-                history.OpenGraph = () => OpenGraph(() => ReadWorkbook(windowId));
                 pane.Visible = true;
-                await history.RefreshAsync(false);
-                if (focusMessage && !history.IsDisposed) history.FocusMessage();
+                history.InvokeRibbonAction(action);
             }
             catch (Exception error)
             {
@@ -234,9 +191,14 @@ namespace OfficeGit.ExcelAddin
         {
             excel = null;
             factory = null;
-            StopServeHost();
             foreach (var pane in panes.Values)
             {
+                try
+                {
+                    var history = pane.ContentControl as HistoryPaneControl;
+                    if (history != null) history.Dispose();
+                }
+                catch (COMException) { }
                 try { pane.Delete(); }
                 catch (COMException) { }
             }

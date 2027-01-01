@@ -356,8 +356,10 @@ public static class Probe
         CheckRejectedQuery(piaFactory.Panes[0], "nonempty _CustomTaskPane");
         Console.WriteLine("PASS: isolated PIA RCW called CreateCTP and pane Title/Width/Visible/Delete with verified HRESULTs and parameters.");
         if (stream != null) Marshal.ReleaseComObject(stream);
+        Console.WriteLine("PIA probe: marshal stream released.");
         Require(piaFactory.LastParent != null, "PIA CreateCTP parent COM parameter was received by the fake factory");
         ((IDisposable)piaFactory.Panes[0].ContentControl).Dispose();
+        Console.WriteLine("PIA probe: pane control disposed.");
         piaFactory.Panes[0].OwnerForm.Dispose();
         File.Delete(marshalPath);
         File.Delete(resultPath);
@@ -588,8 +590,8 @@ public static class Probe
             }
             finally { Marshal.Release(ribbonEntry); }
 
-            var expected = new[] { "OnCommit", "OnHistory", "OnRefresh", "OnOpenGraph" };
-            Require(callbacks.SequenceEqual(new[] { "OnCommit", "OnHistory", "OnHistory", "OnOpenGraph", "OnRefresh" }),
+            var expected = new[] { "OnCommit", "OnHistory", "OnRefresh", "OnOpenGraph", "OnRemote", "OnSettings" };
+            Require(callbacks.SequenceEqual(new[] { "OnCommit", "OnHistory", "OnHistory", "OnOpenGraph", "OnRefresh", "OnRemote", "OnSettings" }),
                 "Ribbon XML button actions");
             var dispatch = Query(unknown, new Guid("00020400-0000-0000-C000-000000000046"), "default IDispatch");
             try
@@ -1042,6 +1044,7 @@ public static class Probe
             if (args.Length != 0 && (args[0] == "status" || args[0] == "log" || args[0] == "commit"))
                 return RunFakeCore(args);
             Require(args.Length == 3, "Usage: Probe.exe Extensibility.dll office.dll OfficeGit.ExcelAddin.dll");
+            AppDomain.CurrentDomain.SetData("OfficeGit.DisableWebView2", true);
             var vendor = Assembly.LoadFrom(args[0]);
             var office = Assembly.LoadFrom(args[1]);
             var addin = Assembly.LoadFrom(args[2]);

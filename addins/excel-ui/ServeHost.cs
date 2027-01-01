@@ -76,12 +76,13 @@ namespace OfficeGit.ExcelAddin
             Uri endpoint;
             if (info == null || !info.TryGetValue("url", out address) || !info.TryGetValue("token", out secret) ||
                 !Uri.TryCreate(address as string, UriKind.Absolute, out endpoint) || endpoint.Scheme != Uri.UriSchemeHttp ||
-                !endpoint.IsLoopback || endpoint.UserInfo.Length != 0 || endpoint.Query.Length != 0 || endpoint.Fragment.Length != 0 ||
+                endpoint.Host != "127.0.0.1" || endpoint.AbsolutePath != "/" || endpoint.UserInfo.Length != 0 ||
+                endpoint.Query.Length != 0 || endpoint.Fragment.Length != 0 ||
                 string.IsNullOrWhiteSpace(secret as string))
                 throw new InvalidDataException("OfficeGit 本地桥接未返回有效的回环地址和令牌。");
             return new UriBuilder(endpoint)
             {
-                Query = "path=" + Uri.EscapeDataString(path)
+                Query = "path=" + Uri.EscapeDataString(path) + "&embed=pane"
             }.Uri;
         }
 

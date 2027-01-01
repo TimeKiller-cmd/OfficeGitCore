@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.Drawing;
+using System.IO;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 using System.Windows.Forms;
@@ -19,7 +21,13 @@ namespace OfficeGit.ExcelAddin
         private readonly Button refresh = new Button { Text = "刷新", AutoSize = true };
         private readonly Label branch = new Label { Text = "当前分支：—", Dock = DockStyle.Fill, AutoEllipsis = true };
         private readonly Button graph = new Button { Text = "完整提交图", AutoSize = true, Enabled = false };
-        internal Action OpenGraph { get; set; }
+        private Control web;
+        private ServeHost host;
+        private Uri url;
+        private string webPath;
+        private string pending;
+        private bool routing;
+        private TaskCompletionSource<bool> loaded;
         private Func<WorkbookState> readWorkbook;
         private string displayedPath;
         private bool tracked;
@@ -67,11 +75,194 @@ namespace OfficeGit.ExcelAddin
             MinimumSize = new Size(210, 170);
             refresh.Click += async (sender, args) => await RefreshAsync(false);
             commit.Click += async (sender, args) => await RefreshAsync(true);
-            graph.Click += (sender, args) => { if (OpenGraph != null) OpenGraph(); };
+            graph.Click += (sender, args) => InvokeRibbonAction("history");
         }
 
         internal void Bind(Func<WorkbookState> reader) { readWorkbook = reader; }
-        internal void FocusMessage() { message.Focus(); }
+        public async void InvokeRibbonAction(string action)
+        {
+            switch (action)
+            {
+                case "commit": case "branch": case "history": case "refresh": case "remote": case "settings": break;
+                default: return;
+            }
+            pending = action;
+            if (routing || IsDisposed || readWorkbook == null) return;
+            routing = true;
+            try
+            {
+                while (!IsDisposed && pending != null)
+                {
+                    action = pending;
+                    pending = null;
+                    var workbook = readWorkbook();
+                    try
+                    {
+                        if (workbook.Path != null && !Equals(AppDomain.CurrentDomain.GetData("OfficeGit.DisableWebView2"), true))
+                        {
+                            await EnsureWebAsync(workbook.Path);
+                            if (IsDisposed) return;
+                            if (!string.Equals(readWorkbook().Path, workbook.Path, StringComparison.OrdinalIgnoreCase))
+                            {
+                                CloseWeb();
+                                continue;
+                            }
+                            if (await ExecuteAsync("window.officeGitRibbonAction('" + action + "')") != "true")
+                                throw new InvalidOperationException("提交图接口不可用。");
+                            if (!IsDisposed) web.Focus();
+                            continue;
+                        }
+                        CloseWeb();
+                    }
+                    catch (Exception)
+                    {
+                        if (IsDisposed) return;
+                        CloseWeb();
+                    }
+                    await RefreshAsync(false);
+                    if (IsDisposed) return;
+                    if (action == "commit") message.Focus();
+                    else if (action == "branch") { state.Text = branch.Text + " · " + state.Text; history.Focus(); }
+                    else if (action == "remote") state.Text = "远程仓库需要嵌入式提交图或 OfficeGit CLI。";
+                    else if (action == "settings") state.Text = "使用 OFFICEGIT_BIN 或 PATH 配置 OfficeGit CLI。";
+                    else history.Focus();
+                }
+            }
+            finally { routing = false; }
+        }
+
+        private async Task EnsureWebAsync(string path)
+        {
+            if (web != null && host != null && host.IsRunning && string.Equals(webPath, path, StringComparison.OrdinalIgnoreCase)) return;
+            CloseWeb();
+            var type = LoadWebType();
+            string workspace = OfficeGitBridge.FindWorkspace(path);
+            web = (Control)Activator.CreateInstance(type);
+            web.Dock = DockStyle.Fill;
+            var creation = type.GetProperty("CreationProperties");
+            if (creation != null)
+            {
+                var options = Activator.CreateInstance(creation.PropertyType);
+                creation.PropertyType.GetProperty("UserDataFolder").SetValue(options,
+                    Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "OfficeGit", "ExcelWebView2"), null);
+                creation.SetValue(web, options, null);
+            }
+            Controls.Add(web);
+            var ensure = Array.Find(type.GetMethods(), method => method.Name == "EnsureCoreWebView2Async" && method.GetParameters().Length == 1)
+                ?? Array.Find(type.GetMethods(), method => method.Name == "EnsureCoreWebView2Async" && method.GetParameters().Length == 2);
+            if (ensure == null) throw new MissingMethodException(type.FullName, "EnsureCoreWebView2Async");
+            await WithTimeout((Task)ensure.Invoke(web, new object[ensure.GetParameters().Length]));
+            if (IsDisposed) return;
+            dynamic core = type.GetProperty("CoreWebView2").GetValue(web, null);
+            core.Settings.AreHostObjectsAllowed = false;
+            core.Settings.AreDevToolsEnabled = false;
+            core.Settings.AreDefaultContextMenusEnabled = false;
+            Hook((object)core, "NewWindowRequested", "BlockNewWindow");
+            Hook((object)core, "NavigationStarting", "CheckNavigation");
+            Hook((object)core, "NavigationCompleted", "CompleteNavigation");
+            var server = host = new ServeHost(workspace);
+            var endpoint = await server.GetGraphUrlAsync(path);
+            if (IsDisposed) return;
+            url = endpoint;
+            loaded = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            core.Navigate(url.AbsoluteUri);
+            await WithTimeout(loaded.Task);
+            if (IsDisposed) return;
+            if (!loaded.Task.Result || await ExecuteAsync(RibbonAdapter) != "true")
+                throw new InvalidOperationException("提交图加载失败。");
+            if (IsDisposed) return;
+            webPath = path;
+            web.BringToFront();
+        }
+
+        private const string RibbonAdapter = @"(() => {
+            if (!document.body.classList.contains('embed') || !document.getElementById('commitGraph')) return false;
+            const nativeAction = window.officeGitRibbonAction;
+            window.officeGitRibbonAction = action => {
+                const byId = id => document.getElementById(id);
+                const invoke = (name, button) => typeof nativeAction === 'function' ? nativeAction(name) : button?.click();
+                byId('pane').classList.remove('is-closed');
+                switch (action) {
+                    case 'commit': byId('commitCta').scrollIntoView({block:'nearest'}); invoke('compose', byId('commitCta')); break;
+                    case 'branch': byId('activeBranch').focus(); break;
+                    case 'history': byId('commitGraph').scrollIntoView({block:'start'}); break;
+                    case 'refresh': invoke('refresh', byId('refresh')); break;
+                    case 'remote': byId('remoteButton').focus(); break;
+                    case 'settings': invoke('settings', document.querySelector('[data-action=settings]')); break;
+                }
+                return true;
+            };
+            return true;
+        })()";
+
+        private async Task<string> ExecuteAsync(string script)
+        {
+            var execution = (Task<string>)((dynamic)web).ExecuteScriptAsync(script);
+            await WithTimeout(execution);
+            return execution.Result;
+        }
+
+        private static async Task WithTimeout(Task operation)
+        {
+            if (await Task.WhenAny(operation, Task.Delay(15000)) != operation)
+                throw new TimeoutException("嵌入式提交图响应超时。");
+            await operation;
+        }
+
+        private static Type LoadWebType()
+        {
+            var folders = new[] { Path.GetDirectoryName(typeof(HistoryPaneControl).Assembly.Location),
+                Path.GetDirectoryName(Application.ExecutablePath),
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Microsoft Office", "root", "Office16"),
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), "Microsoft Office", "root", "Office16") };
+            foreach (string folder in folders)
+            {
+                string core = Path.Combine(folder, "Microsoft.Web.WebView2.Core.dll");
+                string forms = Path.Combine(folder, "Microsoft.Web.WebView2.WinForms.dll");
+                if (!File.Exists(core) || !File.Exists(forms)) continue;
+                Assembly.LoadFrom(core);
+                return Assembly.LoadFrom(forms).GetType("Microsoft.Web.WebView2.WinForms.WebView2", true);
+            }
+            throw new FileNotFoundException("找不到 WebView2 托管程序集。");
+        }
+
+        private void Hook(object source, string eventName, string method)
+        {
+            var member = source.GetType().GetEvent(eventName);
+            member.AddEventHandler(source, Delegate.CreateDelegate(member.EventHandlerType, this,
+                typeof(HistoryPaneControl).GetMethod(method, BindingFlags.Instance | BindingFlags.NonPublic)));
+        }
+
+        private void BlockNewWindow(object sender, EventArgs args) { ((dynamic)args).Handled = true; }
+        private void CheckNavigation(object sender, EventArgs args)
+        {
+            dynamic request = args;
+            request.Cancel = url == null || !string.Equals((string)request.Uri, url.AbsoluteUri, StringComparison.Ordinal);
+        }
+        private void CompleteNavigation(object sender, EventArgs args)
+        {
+            if (loaded != null) loaded.TrySetResult((bool)((dynamic)args).IsSuccess);
+        }
+
+        private void CloseWeb()
+        {
+            url = null;
+            webPath = null;
+            if (loaded != null) loaded.TrySetCanceled();
+            loaded = null;
+            var view = web;
+            var server = host;
+            web = null;
+            host = null;
+            try { if (view != null) view.Dispose(); }
+            finally { if (server != null) server.Dispose(); }
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            try { if (disposing) CloseWeb(); }
+            finally { base.Dispose(disposing); }
+        }
 
         internal async Task RefreshAsync(bool submit)
         {
@@ -134,7 +325,7 @@ namespace OfficeGit.ExcelAddin
                 object branchName;
                 branch.Text = "当前分支：" + (!tracked ? "未登记" :
                     (status.TryGetValue("branch", out branchName) ? branchName as string : null) ?? "未提供");
-                graph.Enabled = tracked && OpenGraph != null;
+                graph.Enabled = tracked;
                 string disk = !tracked ? "未登记" : Equals(status["diskState"], "clean") ? "无变更" : "有变更";
                 state.Text = current.Label + "\r\n磁盘：" + disk + (committed ? " · 提交成功" : "");
             }

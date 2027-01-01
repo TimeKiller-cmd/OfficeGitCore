@@ -15,9 +15,11 @@ if ($LASTEXITCODE -ne 0) { throw "编译失败：$LASTEXITCODE" }
 
 也可使用本机 MSBuild 构建项目文件；该方式需要已安装 .NET Framework 4.8 Targeting Pack。
 
-## 在浏览器查看完整提交图
+## Excel 右侧嵌入式提交图
 
-在「历史旧版」选择「在浏览器打开完整提交图」，或在已登记工作簿的侧栏点击「完整提交图」。这需要支持 `serve` 的 `officegit.exe`。加载项在当前工作区启动回环服务；切换工作区打开图、卸载加载项或退出 Excel 时，原服务会停止。浏览器地址只传工作簿路径，不传启动令牌。旧版 CLI 不提供分支字段时，侧栏显示「未提供」。
+从 Excel 顶部 OfficeGit Ribbon 打开右侧停靠窗格。加载项使用支持 `serve` 的 OfficeGit CLI 和 Edge WebView2 Runtime，在 `127.0.0.1` 随机端口提供提交图，使用网页的 `embed=pane` 布局，不启动外部浏览器。窗口销毁、加载项断开或更换工作簿绑定时关闭相应服务。
+
+部署时将匹配版本的 .NET Framework 版 `Microsoft.Web.WebView2.WinForms.dll`、`Microsoft.Web.WebView2.Core.dll` 和匹配 Excel 位数的 `WebView2Loader.dll` 放在加载项 DLL 旁；如果 Office16 目录已提供这些依赖，可复用。程序集在运行时加载，编译不引用它们。缺少依赖、Runtime 或服务时，退回 WinForms 状态、分支、提交和历史面板；远程操作需要嵌入式提交图或 CLI。
 
 ## 离线 COM 验证
 
@@ -53,34 +55,14 @@ foreach ($arch in @('x86', 'x64')) {
 
 ## 手动注册与注销
 
-**编译不会修改注册表，也不会自动安装插件。** 以下命令会修改注册表，只应由有权限的操作者在关闭 Excel 后手动运行。以 Excel 位数而非 Windows 位数选择 RegAsm；64 位 Excel 使用 Framework64，32 位 Excel 使用 Framework。DLL 必须留在注册时的路径。
-
-在管理员 PowerShell 中运行 RegAsm（下面以 64 位 Excel 为例）：
+**编译和测试不注册插件。** 仅在明确授权后，关闭 Excel，用日常运行 Excel 的用户打开 Windows PowerShell 5.1，在本目录按 Excel 位数执行：
 
 ~~~powershell
-$regasm = 'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\RegAsm.exe'
-$dll = (Resolve-Path '.\bin\OfficeGit.ExcelAddin.dll').Path
-& $regasm $dll /codebase
-if ($LASTEXITCODE -ne 0) { throw "COM 注册失败：$LASTEXITCODE" }
+.\register.ps1 -ExcelArchitecture x64
+.\unregister.ps1 -ExcelArchitecture x64
 ~~~
 
-再以日常运行 Excel 的用户身份登记 Excel 的加载项发现项：
-
-~~~powershell
-$key = 'HKCU:\Software\Microsoft\Office\Excel\Addins\OfficeGit.ExcelAddin.Connect'
-New-Item -Path $key -Force | Out-Null
-New-ItemProperty -Path $key -Name FriendlyName -Value 'OfficeGit' -PropertyType String -Force | Out-Null
-New-ItemProperty -Path $key -Name Description -Value 'OfficeGit 工作簿版本管理' -PropertyType String -Force | Out-Null
-New-ItemProperty -Path $key -Name LoadBehavior -Value 3 -PropertyType DWord -Force | Out-Null
-~~~
-
-注销时先关闭 Excel，用同位数的 RegAsm 在管理员终端执行以下命令，再在 Excel 用户的终端移除上面的发现项：
-
-~~~powershell
-& $regasm $dll /unregister
-# 以下操作只删除本加载项的 Excel 发现项。
-Remove-Item -LiteralPath 'HKCU:\Software\Microsoft\Office\Excel\Addins\OfficeGit.ExcelAddin.Connect'
-~~~
+32 位 Excel 改用 `x86`。脚本仅操作当前用户的 HKCU，不需要管理员权限；支持 `-WhatIf`。只为当前安装的 Excel 位数注册；如果需要切换位数，先用原位数注销。部署 DLL 必须留在注册时的路径；如未使用默认路径，注册时传 `-DllPath`。
 
 ## 使用
 
