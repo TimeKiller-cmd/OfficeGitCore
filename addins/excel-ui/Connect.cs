@@ -9,12 +9,12 @@ using Microsoft.CSharp.RuntimeBinder;
 
 namespace OfficeGit.ExcelAddin
 {
-    [ComVisible(true), Guid("000C0612-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIDispatch)]
+    [ComVisible(true), Guid("B65AD801-ABAF-11D0-BB8B-00A0C90F2744"), InterfaceType(ComInterfaceType.InterfaceIsDual)]
     public interface IDTExtensibility2
     {
-        [DispId(1)] void OnConnection([MarshalAs(UnmanagedType.IDispatch)] object application, ext_ConnectMode connectMode,
-            [MarshalAs(UnmanagedType.IDispatch)] object addInInst, [In, MarshalAs(UnmanagedType.SafeArray, SafeArraySubType = VarEnum.VT_VARIANT)] ref Array custom);
-        [DispId(2)] void OnDisconnection(ext_DisconnectMode removeMode, [In, MarshalAs(UnmanagedType.SafeArray, SafeArraySubType = VarEnum.VT_VARIANT)] ref Array custom);
+        [DispId(1)] void OnConnection([In, MarshalAs(UnmanagedType.IDispatch)] object application, [In] ext_ConnectMode connectMode,
+            [In, MarshalAs(UnmanagedType.IDispatch)] object addInInst, [In, MarshalAs(UnmanagedType.SafeArray, SafeArraySubType = VarEnum.VT_VARIANT)] ref Array custom);
+        [DispId(2)] void OnDisconnection([In] ext_DisconnectMode removeMode, [In, MarshalAs(UnmanagedType.SafeArray, SafeArraySubType = VarEnum.VT_VARIANT)] ref Array custom);
         [DispId(3)] void OnAddInsUpdate([In, MarshalAs(UnmanagedType.SafeArray, SafeArraySubType = VarEnum.VT_VARIANT)] ref Array custom);
         [DispId(4)] void OnStartupComplete([In, MarshalAs(UnmanagedType.SafeArray, SafeArraySubType = VarEnum.VT_VARIANT)] ref Array custom);
         [DispId(5)] void OnBeginShutdown([In, MarshalAs(UnmanagedType.SafeArray, SafeArraySubType = VarEnum.VT_VARIANT)] ref Array custom);
@@ -26,22 +26,40 @@ namespace OfficeGit.ExcelAddin
     [ComVisible(true), Guid("000C0396-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsDual)]
     public interface IRibbonExtensibility
     {
-        [DispId(1)] [return: MarshalAs(UnmanagedType.BStr)] string GetCustomUI([MarshalAs(UnmanagedType.BStr)] string ribbonId);
+        [DispId(1)] [return: MarshalAs(UnmanagedType.BStr)] string GetCustomUI([In, MarshalAs(UnmanagedType.BStr)] string ribbonId);
     }
 
-    [ComVisible(true), Guid("000C033E-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    [ComVisible(true), Guid("000C033E-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsDual)]
     public interface ICustomTaskPaneConsumer
     {
         [DispId(1)] void CTPFactoryAvailable([In, MarshalAs(UnmanagedType.Interface)] ICTPFactory factory);
     }
 
-    [ComImport, Guid("000C033D-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIDispatch)]
+    [ComVisible(true), Guid("000C033D-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsDual)]
     public interface ICTPFactory
     {
-        [return: MarshalAs(UnmanagedType.IDispatch)]
-        object CreateCTP([In, MarshalAs(UnmanagedType.BStr)] string progId,
-            [In, MarshalAs(UnmanagedType.BStr)] string title, [In, Optional, MarshalAs(UnmanagedType.IDispatch)] object parent);
+        [DispId(1)] [return: MarshalAs(UnmanagedType.Interface)]
+        _CustomTaskPane CreateCTP([In, MarshalAs(UnmanagedType.BStr)] string progId,
+            [In, MarshalAs(UnmanagedType.BStr)] string title, [In, Optional, MarshalAs(UnmanagedType.Struct)] object parent);
     }
+
+    [ComVisible(true), Guid("000C033B-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsDual)]
+    public interface _CustomTaskPane
+    {
+        string Title { [DispId(0)] [return: MarshalAs(UnmanagedType.BStr)] get; }
+        object Application { [DispId(1)] [return: MarshalAs(UnmanagedType.IDispatch)] get; }
+        object Window { [DispId(2)] [return: MarshalAs(UnmanagedType.IDispatch)] get; }
+        bool Visible { [DispId(3)] get; [DispId(3)] [param: In] set; }
+        object ContentControl { [DispId(4)] [return: MarshalAs(UnmanagedType.IDispatch)] get; }
+        int Height { [DispId(5)] get; [DispId(5)] [param: In] set; }
+        int Width { [DispId(6)] get; [DispId(6)] [param: In] set; }
+        MsoCTPDockPosition DockPosition { [DispId(7)] get; [DispId(7)] [param: In] set; }
+        MsoCTPDockPositionRestrict DockPositionRestrict { [DispId(8)] get; [DispId(8)] [param: In] set; }
+        [DispId(9)] void Delete();
+    }
+
+    public enum MsoCTPDockPosition { msoCTPDockPositionLeft = 0, msoCTPDockPositionTop = 1, msoCTPDockPositionRight = 2, msoCTPDockPositionBottom = 3, msoCTPDockPositionFloating = 4 }
+    public enum MsoCTPDockPositionRestrict { msoCTPDockPositionRestrictNone = 0, msoCTPDockPositionRestrictNoChange = 1, msoCTPDockPositionRestrictNoHorizontal = 2, msoCTPDockPositionRestrictNoVertical = 3 }
 
     [ComVisible(true), Guid("7CF11789-EC2B-4CB0-B3DD-809A9139836F"), InterfaceType(ComInterfaceType.InterfaceIsIDispatch)]
     public interface IRibbonCallbacks
@@ -52,11 +70,11 @@ namespace OfficeGit.ExcelAddin
     }
 
     [ComVisible(true), Guid("F16353FF-8A03-4C21-A218-E010166DF78A"), ProgId("OfficeGit.ExcelAddin.Connect")]
-    [ClassInterface(ClassInterfaceType.None)]
+    [ClassInterface(ClassInterfaceType.None), ComDefaultInterface(typeof(IRibbonCallbacks))]
     public sealed class Connect : IDTExtensibility2, IRibbonExtensibility, ICustomTaskPaneConsumer, IRibbonCallbacks
     {
         private const string PaneProgId = "OfficeGit.ExcelAddin.HistoryPane";
-        private readonly Dictionary<int, object> panes = new Dictionary<int, object>();
+        private readonly Dictionary<int, _CustomTaskPane> panes = new Dictionary<int, _CustomTaskPane>();
         private dynamic excel;
         private ICTPFactory factory;
 
@@ -90,19 +108,20 @@ namespace OfficeGit.ExcelAddin
                 object window = excel.ActiveWindow;
                 if (window == null) throw new InvalidOperationException("请先打开工作簿。");
                 int windowId = (int)((dynamic)window).Hwnd;
-                if (panes.ContainsKey(windowId))
+                _CustomTaskPane pane;
+                HistoryPaneControl history = null;
+                if (panes.TryGetValue(windowId, out pane))
                 {
-                    try { object content = ((dynamic)panes[windowId]).ContentControl; }
-                    catch (COMException) { panes.Remove(windowId); }
+                    try { history = (HistoryPaneControl)pane.ContentControl; }
+                    catch (COMException) { panes.Remove(windowId); pane = null; }
                 }
-                if (!panes.ContainsKey(windowId))
+                if (pane == null)
                 {
-                    dynamic created = factory.CreateCTP(PaneProgId, "OfficeGit 提交历史", window);
-                    panes.Add(windowId, created);
-                    created.Width = 410;
+                    pane = factory.CreateCTP(PaneProgId, "OfficeGit 提交历史", window);
+                    panes.Add(windowId, pane);
+                    pane.Width = 410;
+                    history = (HistoryPaneControl)pane.ContentControl;
                 }
-                dynamic pane = panes[windowId];
-                var history = (HistoryPaneControl)pane.ContentControl;
                 history.Bind(() => ReadWorkbook(windowId));
                 pane.Visible = true;
                 await history.RefreshAsync(false);
@@ -142,7 +161,7 @@ namespace OfficeGit.ExcelAddin
         {
             excel = null;
             factory = null;
-            foreach (dynamic pane in panes.Values)
+            foreach (var pane in panes.Values)
             {
                 try { pane.Delete(); }
                 catch (COMException) { }
