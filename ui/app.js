@@ -14,6 +14,14 @@ const icon = name => '<svg class="ico" aria-hidden="true"><use href="#i-' + name
 const escape = value => String(value ?? '').replace(/[&<>"']/g, char => ({'&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'}[char]));
 const label = value => typeof value === 'string' ? value : JSON.stringify(value) ?? '—';
 const fileName = path => path.split(/[\\/]/).pop();
+const cleanPath = path => String(path || '').replace(/^\\\\\?\\/, '');
+const hostMeta = path => {
+  const ext = (String(path || '').split('.').pop() || '').toLowerCase();
+  if (ext === 'docx' || ext === 'doc') return { mark: 'W', color: '#185ABD' };
+  if (ext === 'pptx' || ext === 'ppt') return { mark: 'P', color: '#C43E1C' };
+  if (ext === 'vsdx' || ext === 'vsd') return { mark: 'V', color: '#3955A3' };
+  return { mark: 'X', color: '#107C41' };
+};
 const selected = () => state.revisions.find(revision => revision.rev_id === state.selected);
 const dirty = () => ['modified', 'dirty', 'uncommitted', 'untracked'].includes(state.status?.diskState) || state.status?.dirty === true;
 const head = () => state.status?.head ?? null;
@@ -121,6 +129,10 @@ $('ribbon').innerHTML = groups.map(([name, items]) => '<section class="ribbon-gr
 
 function render() {
   const path = state.path;
+  const host = hostMeta(path);
+  const appMark = document.querySelector('.app-mark');
+  if (appMark) appMark.textContent = host.mark;
+  document.documentElement.style.setProperty('--host-color', host.color);
   const statusText = state.loading ? '正在加载工作区…' : state.error ? '后端错误：' + state.error : !path ? '请登记或选择一份 Office 文档。' : !head() ? '尚无提交，请提交初始版本。' : dirty() ? '有未提交改动' : state.status.diskState === 'clean' ? '与最新提交一致' : '磁盘状态：' + label(state.status.diskState);
   $('titleFile').textContent = path ? fileName(path) : 'OfficeGit';
   $('repoState').textContent = state.loading ? '连接中' : state.error ? '异常' : '本地仓库';
@@ -144,21 +156,47 @@ function render() {
   $('remoteDetail').title = remote || '';
   $('remoteButton').textContent = remote ? '更改' : '关联';
   $('canvasKind').textContent = '工作区 · 文档与语义差异';
-  $('canvasFoot').textContent = state.workspace || statusText;
+  $('canvasFoot').textContent = cleanPath(state.workspace) || statusText;
   $('canvas').innerHTML = '<div class="workspace-panel"><h2>工作区文档</h2><div class="workspace-docs">' + state.documents.map(doc => actionButton('choose-doc', fileName(doc.path), 'file', 'class="pill tonal" data-id="' + escape(doc.path) + '" aria-pressed="' + (doc.path === path) + '"')).join('') + '</div><div id="canvasDiff">' + escape(statusText) + '</div></div>';
   renderWorking();
   renderHistory();
 }
 
+const CHANGE_LABELS = {
+  value_change: '单元格值变更', formula_change: '公式变更', row_added: '新增行', row_deleted: '删除行',
+  column_moved: '列移动', sheet_added: '新增工作表', sheet_deleted: '删除工作表',
+  duplicate_key_warning: '重复主键警告', slide_added: '新增幻灯片', slide_deleted: '删除幻灯片',
+  slide_moved: '幻灯片调序', notes_change: '备注修改', text_change: '文本变更', table_change: '表格变更',
+  layout_move: '仅移动坐标', topology_change: '连接拓扑变更', shape_added: '新增图形', shape_deleted: '删除图形',
+  page_added: '新增页面', page_deleted: '删除页面', byte_change: '文件内容变更', text_diff: '文本变更'
+};
+
+function formatChangeTitle(change) {
+  const kind = CHANGE_LABELS[change.type] || change.type || '变更';
+  const loc = [
+    change.sheet && (change.after_cell || change.before_cell) ? change.sheet + '!' + (change.after_cell || change.before_cell) : change.sheet,
+    change.page,
+    change.slide_index ? '第 ' + change.slide_index + ' 页' : '',
+    change.shape_name || (change.shape_id ? '图形 #' + change.shape_id : ''),
+    change.connector_id ? '连接器 #' + change.connector_id : ''
+  ].filter(Boolean).join(' · ');
+  return loc ? kind + ' · ' + loc : kind;
+}
+
 function diffMarkup(diff) {
   if (!diff) return '<p class="empty-text">尚未读取语义差异。</p>';
-  if (diff.unsupported) return '<p class="notice">' + escape(label(diff.unsupported)) + '</p>';
+  if (typeof diff.unsupported === 'string' && !Array.isArray(diff.changes)) {
+    return '<p class="notice">' + escape(diff.unsupported) + '</p>';
+  }
   if (!Array.isArray(diff.changes)) return '<pre class="api-json">' + escape(JSON.stringify(diff, null, 2)) + '</pre>';
   if (!diff.changes.length) return '<p class="empty-text">没有检测到语义差异。</p>';
   return '<ul class="delta-list">' + diff.changes.map(change => {
-    const { before, after, ...meta } = change;
-    const title = Object.values(meta).map(label).join(' · ');
-    return '<li><strong>' + escape(title) + '</strong><div class="delta-values"><span class="from">' + escape(label(before ?? '（无）')) + '</span><span aria-hidden="true">→</span><span class="to">' + escape(label(after ?? '（无）')) + '</span></div></li>';
+    const title = formatChangeTitle(change);
+    const hasValues = change.before !== undefined || change.after !== undefined;
+    const values = hasValues
+      ? '<div class="delta-values"><span class="from">' + escape(label(change.before ?? '（无）')) + '</span><span aria-hidden="true">→</span><span class="to">' + escape(label(change.after ?? '（无）')) + '</span></div>'
+      : '';
+    return '<li><strong>' + escape(title) + '</strong>' + values + '</li>';
   }).join('') + '</ul>';
 }
 
@@ -208,7 +246,7 @@ function renderHistory() {
       '<label class="row-check"><input type="checkbox" aria-label="选择 ' + escape(title) + '" data-id="' + escape(id) + '"' + (checked ? ' checked' : '') + '></label>' +
       actionButton('select-commit', '', '', 'class="graph-hit" aria-label="选择 ' + escape(title) + '" data-id="' + escape(id) + '"') +
       '<button type="button" class="commit-info" data-action="select-commit" data-id="' + escape(id) + '"><span class="commit-title"><strong>' + escape(title) + '</strong>' + tag + '</span><span class="commit-meta">' + escape(revision.author) + ' · <code>' + escape(id.slice(0,8)) + '</code> · <time>' + escape(date(revision.timestamp)) + '</time></span></button></div>' +
-      (opened ? '<div class="row-detail"><div class="detail-heading"><strong>语义 Diff</strong><span>父提交：' + escape(parents(revision).join(' · ') || '无') + '</span></div>' + (state.detail?.error ? '<p class="error">' + escape(state.detail.error) + '</p>' : state.detail?.result ? diffMarkup(state.detail.result) : state.detail?.initial ? '<p class="empty-text">初始提交没有父版本，无法做跨版本对比。</p>' : '正在加载语义差异…') + hash(revision) + '</div>' : '') + '</li>';
+      (opened ? '<div class="row-detail"><div class="detail-heading"><strong>语义 Diff</strong><span>父提交：' + escape(parents(revision).map(p => p.slice(0, 8)).join(' · ') || '无') + '</span></div>' + (state.detail?.error ? '<p class="error">' + escape(state.detail.error) + '</p>' : state.detail?.result ? diffMarkup(state.detail.result) : state.detail?.initial ? '<p class="empty-text">初始提交没有父版本，无法做跨版本对比。</p>' : '正在加载语义差异…') + hash(revision) + '</div>' : '') + '</li>';
   }).join('');
   $('emptyResults').hidden = rows.length > 0;
   $('emptyMessage').textContent = state.loading ? '正在加载提交记录…' : state.error ? '无法加载提交记录，请刷新重试。' : !state.path ? '登记或选择文档后，提交记录将显示在这里。' : !state.revisions.length ? '暂无提交记录。' : '没有匹配的提交，请调整搜索或筛选条件。';
@@ -283,6 +321,12 @@ function dialog(title, body, confirmLabel, submit) {
   $('modalBody').innerHTML = body + '<p class="error" id="dialogError" role="alert" hidden></p>';
   $('modalFooter').innerHTML = '<button type="button" class="pill tonal" data-action="close-dialog">' + (submit ? '取消' : '关闭') + '</button>' + (submit ? '<button type="submit" class="pill filled" id="dialogConfirm">' + escape(confirmLabel) + '</button>' : '');
   modalSubmit = submit;
+  const closedBox = $('hostClosed');
+  const confirmBtn = $('dialogConfirm');
+  if (closedBox && confirmBtn) {
+    confirmBtn.disabled = !closedBox.checked;
+    closedBox.addEventListener('change', () => { confirmBtn.disabled = !closedBox.checked; });
+  }
   if (!$('modal').open) $('modal').showModal();
   $('modalBody').querySelector('input,select')?.focus();
 }
@@ -413,8 +457,8 @@ const actions = {
   associate: () => dialog('关联远程仓库', field('本机同步目录', state.status?.remoteUrl || ''), '保存关联', () => mutate('remote/set', {path: state.path, url: input()}, '远程仓库已关联。')),
   push: () => remoteSync('push', '推送'),
   pull: () => remoteSync('pull', '拉取'),
-  project: () => dialog('工作区概览', '<p>' + escape(state.workspace) + '</p><p>已登记 ' + state.documents.length + ' 份文档</p>'),
-  settings: () => dialog('连接设置', '<p>当前工作区：' + escape(state.workspace || '尚未连接') + '</p><p>连接配置由本机 OfficeGit 服务启动参数决定。</p>', '重新连接', () => refresh()),
+  project: () => dialog('工作区概览', '<p>' + escape(cleanPath(state.workspace)) + '</p><p>已登记 ' + state.documents.length + ' 份文档</p>'),
+  settings: () => dialog('连接设置', '<p>当前工作区：' + escape(cleanPath(state.workspace) || '尚未连接') + '</p><p>连接配置由本机 OfficeGit 服务启动参数决定。</p>', '重新连接', () => refresh()),
   'select-commit': id => { state.selected = id; renderHistory(); },
   'expand-commit': expand,
   'compare-checked': compareBatch,

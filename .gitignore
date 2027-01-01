@@ -7,3 +7,5 @@ obj/
 *.pdb
 .DS_Store
 AGENTS.md
+design-proposals/
+design-proposals-pane/
