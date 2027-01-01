@@ -1,4 +1,4 @@
-# OfficeGitCore v0.2.0
+# OfficeGitCore v0.4.1
 
 离线的单文档版本管理。Rust 核心无第三方依赖；语义比较使用 Python 适配器，不启动 Office、不执行宏。
 
@@ -19,6 +19,7 @@ cargo build --locked --offline --target-dir target
 
 ## 使用约定
 
+- `officegit --help` 列出所有命令；`officegit <command> --help` 查看参数和示例。两种用法均可用 `-h`。
 - `init --workspace <dir>` 初始化已有目录。其余命令默认使用当前目录；相对文档路径和导出路径以工作区为起点。
 - `add` 登记文档，`commit` 创建快照并推进版本链。`--expected-head null` 表示预期尚无版本。时间戳为 Unix 毫秒。
 - `export --rev <rev> --out <path>` 不覆盖已有路径；目标文件系统须支持硬链接。
@@ -37,7 +38,7 @@ officegit diff report.pptx --from <rev1> --to <rev2> --json
 从同一已登记文档的历史中选择两个 `rev_id`。此版本要求工作区中的文档路径仍存在，但不比较未提交的文件内容。可加 `--workspace <dir>`。命令校验对象摘要和大小，将 Office 快照复制到临时文件交给适配器，正常返回或报错时清理临时文件。
 
 - Excel（`.xlsx`）：工作表、行、列、单元格值与公式；不计算公式。
-- PowerPoint（`.pptx`）：幻灯片顺序、增删页、形状文字、表格及演讲者备注。
+- PowerPoint（`.pptx`）：幻灯片顺序、增删页、形状文字、表格、演讲者备注和嵌入图片的增删与替换；不比较图片位置、裁剪或外链内容。
 - Visio（`.vsdx`）：形状位置、文字及连接端点。
 - 其他格式：比较快照字节，并报告变化前后的 SHA-256 和大小；不调用 Python。
 

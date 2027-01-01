@@ -64,6 +64,44 @@ fn value<'a>(object: &'a J, key: &str) -> &'a str {
 }
 
 #[test]
+fn help_prints_usage_without_running_commands() {
+    for flag in ["--help", "-h", "help"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_officegit"))
+            .arg(flag)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(0));
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(stdout.contains("Usage: officegit <command>"));
+        for command in [
+            "init", "add", "list", "status", "commit", "log", "diff", "branch", "export",
+            "restore", "remote", "serve",
+        ] {
+            assert!(
+                stdout
+                    .lines()
+                    .any(|line| line.split_whitespace().next() == Some(command))
+            );
+        }
+    }
+    for flag in ["--help", "-h"] {
+        for command in ["diff", "serve"] {
+            let output = Command::new(env!("CARGO_BIN_EXE_officegit"))
+                .args([command, flag])
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(0));
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            assert!(stdout.contains(&format!("Usage: officegit {command}")));
+            assert!(stdout.contains("Example:"));
+            if command == "diff" {
+                assert!(stdout.contains("--from <rev> --to <rev>"));
+            }
+        }
+    }
+}
+
+#[test]
 fn failed_adapter_diff_preserves_original_history_and_snapshots() {
     let ws = Workspace::new();
     let python = std::env::var("OFFICEGIT_PYTHON").unwrap_or_else(|_| "python".into());

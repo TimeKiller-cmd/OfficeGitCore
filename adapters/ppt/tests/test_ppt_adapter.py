@@ -1,12 +1,15 @@
 """Unit tests for the OfficeGit PowerPoint semantic diff adapter."""
 
+import hashlib
 import json
 import subprocess
 import sys
 import tempfile
 import unittest
+from io import BytesIO
 from pathlib import Path
 
+from PIL import Image
 from pptx import Presentation
 from pptx.util import Inches
 
@@ -66,6 +69,50 @@ class PptAdapterTest(unittest.TestCase):
         self.assertIn("table_change", kinds)
         self.assertEqual(before.read_bytes(), before_bytes)
         self.assertEqual(after.read_bytes(), after_bytes)
+
+    def test_embedded_image_insertion_replacement_and_deletion(self):
+        def png(color):
+            with Image.new("RGB", (2, 2), color) as image, BytesIO() as output:
+                image.save(output, format="PNG")
+                return output.getvalue()
+
+        before = self.root / "before.pptx"
+        after = self.root / "after.pptx"
+        old_bytes = png("red")
+        new_bytes = png("blue")
+        old_digest = hashlib.sha256(old_bytes).hexdigest()[:16]
+        new_digest = hashlib.sha256(new_bytes).hexdigest()[:16]
+        prs = Presentation()
+        slide = prs.slides.add_slide(prs.slide_layouts[6])
+        group = slide.shapes.add_group_shape()
+        replaced = group.shapes.add_picture(BytesIO(old_bytes), 0, 0)
+        deleted = slide.shapes.add_picture(BytesIO(old_bytes), 0, 0)
+        slide.shapes.add_picture(BytesIO(old_bytes), 0, 0)
+        prs.save(before)
+
+        added = slide.shapes.add_picture(BytesIO(new_bytes), 0, 0)
+        _, relationship_id = slide.part.get_or_add_image_part(BytesIO(new_bytes))
+        replaced._pic.blipFill.blip.rEmbed = relationship_id
+        slide.shapes._spTree.remove(deleted._element)
+        prs.save(after)
+
+        result = ppt_diff.diff_presentations(before, after)
+        self.assertTrue(result["changed"])
+        self.assertNotIn("media_streams", result["unsupported"])
+        self.assertIn("audio_video_streams", result["unsupported"])
+        self.assertEqual(len(result["changes"]), 3, result["changes"])
+        changes = {change["type"]: change for change in result["changes"]}
+        for kind, shape, prior, current in (
+            ("image_added", added, None, new_digest),
+            ("image_deleted", deleted, old_digest, None),
+            ("image_changed", replaced, old_digest, new_digest),
+        ):
+            with self.subTest(kind=kind):
+                change = changes[kind]
+                self.assertEqual(change["slide_id"], slide.slide_id)
+                self.assertEqual(change["shape_id"], str(shape.shape_id))
+                self.assertEqual((change["before"], change["after"]), (prior, current))
+        self.assertEqual(changes["image_changed"]["group_path"][0]["shape_id"], str(group.shape_id))
 
     def test_cli_json_output(self):
         before = self.root / "a.pptx"

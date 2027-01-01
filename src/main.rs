@@ -517,10 +517,122 @@ fn status(document: J, head: J, disk: &str, branch: J, remote: J) -> J {
         ("canOverwrite", J::Bool(false)),
     ])
 }
+fn print_help(args: &[String]) -> bool {
+    let args: Vec<_> = args
+        .iter()
+        .map(String::as_str)
+        .filter(|arg| *arg != "--json")
+        .collect();
+    let command = match args.as_slice() {
+        ["--help" | "-h" | "help"] => {
+            println!(
+                "Usage: officegit <command> [options]
+
+Commands:
+  init     Initialize a workspace
+  add      Register a document
+  list     List registered documents
+  status   Show working copy status
+  commit   Save a revision
+  log      List revisions
+  diff     Compare revisions
+  branch   Manage branches
+  export   Write a revision to a separate file
+  restore  Preview or apply a restore
+  remote   Configure or sync a remote
+  serve    Start the local web interface
+
+Run officegit <command> --help for arguments and examples."
+            );
+            return true;
+        }
+        [command, "--help" | "-h"] => *command,
+        [
+            "branch",
+            "list" | "create" | "switch" | "delete",
+            "--help" | "-h",
+        ] => "branch",
+        ["remote", "set" | "push" | "pull", "--help" | "-h"] => "remote",
+        _ => return false,
+    };
+    let (arguments, details, example_args) = match command {
+        "init" => (
+            "--workspace <dir>",
+            "Initialize a workspace.",
+            "--workspace .",
+        ),
+        "add" => ("<file>", "Register a document.", "report.pptx"),
+        "list" => ("", "List registered documents.", ""),
+        "status" => (
+            "<file>",
+            "Show the tracked document and working copy status.",
+            "report.pptx",
+        ),
+        "commit" => (
+            "<file> -m <message> [--author <name>] [--expected-head <rev>]",
+            "Save a revision. -m sets its message; --author defaults to local; --expected-head rejects a stale head.",
+            "report.pptx -m \"Update charts\"",
+        ),
+        "log" => (
+            "<file>",
+            "List revisions of a tracked document.",
+            "report.pptx",
+        ),
+        "diff" => (
+            "<file> --from <rev> --to <rev>",
+            "Compare the revision IDs given to --from and --to.",
+            "report.pptx --from <rev1> --to <rev2>",
+        ),
+        "branch" => (
+            "<list|create|switch|delete> <file> [--name <name>] [--assume-closed]",
+            "List or manage branches. --name is required except for list; --assume-closed confirms the document is closed when switching.",
+            "create report.pptx --name review",
+        ),
+        "export" => (
+            "<file> --rev <rev> --out <path>",
+            "Write revision --rev to the destination given by --out.",
+            "report.pptx --rev <rev> --out report-copy.pptx",
+        ),
+        "restore" => (
+            "<file> --rev <rev> [--apply <preview-id> --assume-closed]",
+            "Preview restoring --rev. To apply it, supply the preview ID and confirm the document is closed.",
+            "report.pptx --rev <rev>",
+        ),
+        "remote" => (
+            "<set|push|pull> <file> [--url <path>]",
+            "Set a local filesystem remote with --url, or push to or pull from the configured remote.",
+            "set report.pptx --url D:/officegit-remote",
+        ),
+        "serve" => (
+            "--workspace <dir> [--port <port>] [--ui-dir <dir>]",
+            "Serve a workspace on localhost. --port defaults to 18430; --ui-dir selects the web UI files.",
+            "--workspace . --port 18430",
+        ),
+        _ => return false,
+    };
+    let usage = format!("officegit {command} {arguments}");
+    let example = format!("officegit {command} {example_args}");
+    println!(
+        "Usage: {}\n\n{details}\n\nExample: {}",
+        usage.trim_end(),
+        example.trim_end()
+    );
+    if command != "serve" {
+        if command != "init" {
+            println!("\n  --workspace <dir>  Workspace (default: current directory).");
+        }
+        println!("  --json  Output command results as JSON.");
+    }
+    true
+}
+
 fn main() -> std::process::ExitCode {
     let raw: Vec<_> = std::env::args_os().skip(1).collect();
     let json = raw.iter().any(|arg| arg == "--json");
     let args: Option<Vec<_>> = raw.into_iter().map(|arg| arg.into_string().ok()).collect();
+    if args.as_deref().is_some_and(print_help) {
+        return std::process::ExitCode::SUCCESS;
+    }
     if let Some([command, rest @ ..]) = args.as_deref()
         && command == "serve"
     {

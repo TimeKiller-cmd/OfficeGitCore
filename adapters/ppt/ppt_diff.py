@@ -10,6 +10,7 @@ from pathlib import Path
 
 from pptx import Presentation
 from pptx.enum.shapes import MSO_SHAPE_TYPE
+from pptx.shapes.picture import Picture
 
 
 def _sha8(text: str) -> str:
@@ -31,8 +32,14 @@ def _extract_slide(slide, index: int) -> dict:
     shapes = {}
     tables = {}
     table_paths = {}
+    images = {}
     for sh, group_path in _iter_shapes(slide.shapes):
         sid = str(sh.shape_id)
+        if isinstance(sh, Picture) and sh._pic.blip_rId is not None:
+            images[sid] = {
+                "digest": hashlib.sha256(sh.image.blob).hexdigest()[:16],
+                "group_path": list(group_path),
+            }
         if sh.has_text_frame:
             shapes[sid] = {"name": sh.name, "text": sh.text_frame.text,
                            "group_path": list(group_path)}
@@ -52,6 +59,7 @@ def _extract_slide(slide, index: int) -> dict:
         "shapes": shapes,
         "tables": tables,
         "table_paths": table_paths,
+        "images": images,
         "notes": notes,
         "fingerprint": fingerprint,
     }
@@ -172,11 +180,37 @@ def diff_presentations(before_path: str | Path, after_path: str | Path) -> dict:
                     "evidence": "table_cells",
                 })
 
+        for shape_id in sorted(b["images"].keys() | a["images"].keys()):
+            before_image = b["images"].get(shape_id)
+            after_image = a["images"].get(shape_id)
+            before_digest = before_image["digest"] if before_image else None
+            after_digest = after_image["digest"] if after_image else None
+            if before_digest == after_digest:
+                continue
+            if before_digest is None:
+                change_type = "image_added"
+            elif after_digest is None:
+                change_type = "image_deleted"
+            else:
+                change_type = "image_changed"
+            group_path = (after_image or before_image)["group_path"]
+            changes.append({
+                "type": change_type,
+                "slide_id": sid,
+                "slide_index": a["index"],
+                "shape_id": shape_id,
+                **({"group_path": group_path} if group_path else {}),
+                "before": before_digest,
+                "after": after_digest,
+                "confidence": "high",
+                "evidence": "image_sha256_prefix",
+            })
+
     return {
         "format": "pptx",
         "changed": bool(changes),
         "changes": changes,
-        "unsupported": ["animations", "master_layouts", "media_streams", "group_structure"],
+        "unsupported": ["animations", "master_layouts", "audio_video_streams", "group_structure"],
     }
 
 
