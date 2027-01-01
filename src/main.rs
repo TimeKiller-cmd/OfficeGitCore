@@ -3,6 +3,7 @@ mod diff;
 mod digest;
 mod json;
 mod remote;
+mod serve;
 mod store;
 
 use digest::sha;
@@ -521,6 +522,17 @@ fn main() -> std::process::ExitCode {
     let raw: Vec<_> = std::env::args_os().skip(1).collect();
     let json = raw.iter().any(|arg| arg == "--json");
     let args: Option<Vec<_>> = raw.into_iter().map(|arg| arg.into_string().ok()).collect();
+    if let Some([command, rest @ ..]) = args.as_deref()
+        && command == "serve"
+    {
+        return match serve::run(rest) {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(Error(exit, code, message)) => {
+                eprintln!("{code}: {message}");
+                std::process::ExitCode::from(exit as u8)
+            }
+        };
+    }
     if args.as_deref() == Some(&["--version".into()]) {
         println!("officegit {}", env!("CARGO_PKG_VERSION"));
         return std::process::ExitCode::SUCCESS;
