@@ -1,5 +1,5 @@
 use crate::{Args, Error, J, Repo, Result, field, obj, s, sha, store};
-use std::{collections::BTreeMap, fs, path::Path};
+use std::{collections::BTreeMap, path::Path};
 
 pub struct Branches {
     pub current: String,
@@ -160,13 +160,8 @@ pub fn run(
             }
             let target = record(history, document, target);
             let target_digest = field(target, "digest_sha256")?;
-            let original = fs::read(path).map_err(|error| {
-                if error.kind() == std::io::ErrorKind::NotFound {
-                    Error::busy("Original is missing")
-                } else {
-                    error.into()
-                }
-            })?;
+            let original = store::read_shared_optional(path)?
+                .ok_or_else(|| Error::busy("Original is missing"))?;
             let original_digest = sha(&original);
             if original_digest != target_digest {
                 let current = record(history, document, branches.head());

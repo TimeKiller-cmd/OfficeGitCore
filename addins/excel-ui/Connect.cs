@@ -70,6 +70,16 @@ namespace OfficeGit.ExcelAddin
         [DispId(4)] void OnOpenGraph([MarshalAs(UnmanagedType.IDispatch)] object control);
         [DispId(5)] void OnRemote([MarshalAs(UnmanagedType.IDispatch)] object control);
         [DispId(6)] void OnSettings([MarshalAs(UnmanagedType.IDispatch)] object control);
+        [DispId(7)] void OnCompareLatest([MarshalAs(UnmanagedType.IDispatch)] object control);
+        [DispId(8)] void OnNewBranch([MarshalAs(UnmanagedType.IDispatch)] object control);
+        [DispId(9)] void OnSwitchBranch([MarshalAs(UnmanagedType.IDispatch)] object control);
+        [DispId(10)] void OnDeleteBranch([MarshalAs(UnmanagedType.IDispatch)] object control);
+        [DispId(11)] void OnPreview([MarshalAs(UnmanagedType.IDispatch)] object control);
+        [DispId(12)] void OnSaveCopy([MarshalAs(UnmanagedType.IDispatch)] object control);
+        [DispId(13)] void OnRestore([MarshalAs(UnmanagedType.IDispatch)] object control);
+        [DispId(14)] void OnAddDoc([MarshalAs(UnmanagedType.IDispatch)] object control);
+        [DispId(15)] void OnPull([MarshalAs(UnmanagedType.IDispatch)] object control);
+        [DispId(16)] void OnPush([MarshalAs(UnmanagedType.IDispatch)] object control);
     }
 
     [ComVisible(true), Guid("F16353FF-8A03-4C21-A218-E010166DF78A"), ProgId("OfficeGit.ExcelAddin.Connect")]
@@ -94,19 +104,27 @@ namespace OfficeGit.ExcelAddin
   <tab id=""OfficeGitTab"" label=""OfficeGit"">
   <group id=""OfficeGitReviewGroup"" label=""提交与审阅"">
     <button id=""OfficeGitCommit"" label=""提交版本"" size=""large"" imageMso=""FileSaveAs"" onAction=""OnCommit"" />
+    <button id=""OfficeGitHistory"" label=""提交图"" size=""large"" imageMso=""ChartTypeLineInsertGallery"" onAction=""OnHistory"" />
+    <button id=""OfficeGitCompareLatest"" label=""对比版本"" size=""large"" imageMso=""ReviewCompareTwoVersions"" onAction=""OnCompareLatest"" />
   </group>
   <group id=""OfficeGitBranchGroup"" label=""分支"">
-    <button id=""OfficeGitBranch"" label=""查看当前分支"" size=""large"" imageMso=""OutlineShowDetail"" onAction=""OnHistory"" />
+    <button id=""OfficeGitNewBranch"" label=""新建分支"" size=""normal"" imageMso=""OutlineShowDetail"" onAction=""OnNewBranch"" />
+    <button id=""OfficeGitSwitchBranch"" label=""切换分支"" size=""normal"" imageMso=""GoTo"" onAction=""OnSwitchBranch"" />
+    <button id=""OfficeGitDeleteBranch"" label=""删除分支"" size=""normal"" imageMso=""Delete"" onAction=""OnDeleteBranch"" />
   </group>
   <group id=""OfficeGitHistoryGroup"" label=""历史旧版"">
-    <button id=""OfficeGitHistory"" label=""提交历史"" size=""large"" imageMso=""ReviewTrackChanges"" onAction=""OnHistory"" />
-    <button id=""OfficeGitGraph"" label=""完整提交图"" size=""large"" imageMso=""ChartTypeLineInsertGallery"" onAction=""OnOpenGraph"" />
+    <button id=""OfficeGitPreview"" label=""预览旧版"" size=""normal"" imageMso=""PrintPreviewAndPrint"" onAction=""OnPreview"" />
+    <button id=""OfficeGitSaveCopy"" label=""另存旧版"" size=""normal"" imageMso=""FileSaveAsOtherFormats"" onAction=""OnSaveCopy"" />
+    <button id=""OfficeGitRestore"" label=""恢复旧版"" size=""normal"" imageMso=""Undo"" onAction=""OnRestore"" />
   </group>
   <group id=""OfficeGitProjectGroup"" label=""项目管理"">
-    <button id=""OfficeGitRefresh"" label=""刷新工作簿状态"" size=""large"" imageMso=""RefreshAll"" onAction=""OnRefresh"" />
+    <button id=""OfficeGitAddDoc"" label=""登记文档"" size=""large"" imageMso=""FileNewDefault"" onAction=""OnAddDoc"" />
+    <button id=""OfficeGitRefresh"" label=""刷新状态"" size=""large"" imageMso=""RefreshAll"" onAction=""OnRefresh"" />
   </group>
   <group id=""OfficeGitRemoteGroup"" label=""远程协作"">
-    <button id=""OfficeGitRemote"" label=""远程仓库"" size=""large"" imageMso=""WebPagePreview"" onAction=""OnRemote"" />
+    <button id=""OfficeGitPull"" label=""拉取"" size=""normal"" imageMso=""ImportMoreMenu"" onAction=""OnPull"" />
+    <button id=""OfficeGitPush"" label=""推送"" size=""normal"" imageMso=""ExportMoreMenu"" onAction=""OnPush"" />
+    <button id=""OfficeGitRemote"" label=""关联仓库"" size=""normal"" imageMso=""WebPagePreview"" onAction=""OnRemote"" />
   </group>
   <group id=""OfficeGitSettingsGroup"" label=""设置"">
     <button id=""OfficeGitSettings"" label=""连接设置"" size=""large"" imageMso=""FileProperties"" onAction=""OnSettings"" />
@@ -116,18 +134,21 @@ namespace OfficeGit.ExcelAddin
         }
 
         public void OnCommit(object control) { ShowPane("commit"); }
-        public void OnHistory(object control)
-        {
-            string action = "history";
-            try { if (control != null && ((dynamic)control).Id == "OfficeGitBranch") action = "branch"; }
-            catch (RuntimeBinderException) { }
-            catch (COMException) { }
-            ShowPane(action);
-        }
+        public void OnHistory(object control) { ShowPane("history"); }
         public void OnRefresh(object control) { ShowPane("refresh"); }
         public void OnOpenGraph(object control) { ShowPane("history"); }
         public void OnRemote(object control) { ShowPane("remote"); }
         public void OnSettings(object control) { ShowPane("settings"); }
+        public void OnCompareLatest(object control) { ShowPane("compare-latest"); }
+        public void OnNewBranch(object control) { ShowPane("new-branch"); }
+        public void OnSwitchBranch(object control) { ShowPane("switch-branch"); }
+        public void OnDeleteBranch(object control) { ShowPane("delete-branch"); }
+        public void OnPreview(object control) { ShowPane("preview"); }
+        public void OnSaveCopy(object control) { ShowPane("save-copy"); }
+        public void OnRestore(object control) { ShowPane("restore"); }
+        public void OnAddDoc(object control) { ShowPane("add"); }
+        public void OnPull(object control) { ShowPane("pull"); }
+        public void OnPush(object control) { ShowPane("push"); }
 
         private void ShowPane(string action)
         {

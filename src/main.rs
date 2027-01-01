@@ -258,7 +258,7 @@ fn run(args: Args) -> Result<J> {
         if document.is_some() {
             return Err(Error::args("Document already registered"));
         }
-        let bytes = fs::read(&path)?;
+        let bytes = store::read_shared(&path)?;
         let doc_id = id();
         let digest = sha(&bytes);
         let entry = obj([
@@ -336,7 +336,7 @@ fn run(args: Args) -> Result<J> {
                     ));
                 }
             }
-            let bytes = fs::read(path)?;
+            let bytes = store::read_shared(&path)?;
             let digest = sha(&bytes);
             let revision = obj([
                 ("rev_id", s(id())),
@@ -410,7 +410,7 @@ fn run(args: Args) -> Result<J> {
                     ("digest_sha256", s(digest)),
                 ]));
             }
-            let original = present.then(|| fs::read(&path)).transpose()?;
+            let original = present.then(|| store::read_shared(&path)).transpose()?;
             let expected = original.as_deref().map(sha);
             let binding = obj([
                 ("documentId", s(doc_id)),
@@ -499,11 +499,10 @@ fn validate_registered_path(repo: &Repo, path: &Path) -> Result<()> {
 }
 
 fn disk_state(path: &Path, baseline: &str) -> Result<&'static str> {
-    match fs::read(path) {
-        Ok(bytes) if sha(&bytes) == baseline => Ok("clean"),
-        Ok(_) => Ok("modified"),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok("missing"),
-        Err(error) => Err(error.into()),
+    match store::read_shared_optional(path)? {
+        Some(bytes) if sha(&bytes) == baseline => Ok("clean"),
+        Some(_) => Ok("modified"),
+        None => Ok("missing"),
     }
 }
 

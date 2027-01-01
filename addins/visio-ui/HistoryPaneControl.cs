@@ -99,7 +99,10 @@ namespace OfficeGit.VisioAddin
         {
             switch (action)
             {
-                case "commit": case "branch": case "history": case "refresh": case "remote": case "settings": break;
+                case "commit": case "history": case "compare-latest":
+                case "new-branch": case "switch-branch": case "delete-branch":
+                case "preview": case "save-copy": case "restore":
+                case "add": case "refresh": case "pull": case "push": case "remote": case "settings": break;
                 default: return;
             }
             pending = action;
@@ -138,10 +141,9 @@ namespace OfficeGit.VisioAddin
                     await RefreshAsync(false);
                     if (IsDisposed) return;
                     if (action == "commit") message.Focus();
-                    else if (action == "branch") { state.Text = branch.Text + " · " + state.Text; history.Focus(); }
-                    else if (action == "remote") state.Text = "远程仓库需要嵌入式提交图或 OfficeGit CLI。";
                     else if (action == "settings") state.Text = "使用 OFFICEGIT_BIN 或 PATH 配置 OfficeGit CLI。";
-                    else history.Focus();
+                    else if (action == "history" || action == "refresh") history.Focus();
+                    else state.Text = "此操作需要嵌入式提交图或 OfficeGit CLI。";
                 }
             }
             finally { routing = false; }
@@ -194,19 +196,31 @@ namespace OfficeGit.VisioAddin
         }
 
         private const string RibbonAdapter = @"(() => {
-            if (!document.getElementById('commitGraph')) return false;
+            const pane = document.getElementById('pane');
             const nativeAction = window.officeGitRibbonAction;
+            if (!pane || !document.getElementById('commitGraph') || typeof nativeAction !== 'function') return false;
             window.officeGitRibbonAction = action => {
-                const byId = id => document.getElementById(id);
-                const invoke = (name, button) => typeof nativeAction === 'function' ? nativeAction(name) : button?.click();
-                byId('pane').classList.remove('is-closed');
+                pane.classList.remove('is-closed');
                 switch (action) {
-                    case 'commit': byId('commitCta').scrollIntoView({block:'nearest'}); invoke('compose', byId('commitCta')); break;
-                    case 'branch': byId('activeBranch').focus(); break;
-                    case 'history': document.querySelector('.pane-scroll')?.scrollTo({top:0}); break;
-                    case 'refresh': invoke('refresh', byId('refresh')); break;
-                    case 'remote': byId('remoteButton').focus(); break;
-                    case 'settings': invoke('settings', document.querySelector('[data-action=settings]')); break;
+                    case 'history':
+                        document.getElementById('paneScroll')?.scrollTo({top:0});
+                        break;
+                    case 'add': {
+                        const button = document.querySelector('[data-action=add]');
+                        if (!button) return false;
+                        button.click();
+                        break;
+                    }
+                    case 'commit':
+                        document.getElementById('commitCta')?.scrollIntoView({block:'nearest'});
+                        void nativeAction('compose');
+                        break;
+                    case 'remote':
+                        void nativeAction('associate');
+                        break;
+                    default:
+                        void nativeAction(action);
+                        break;
                 }
                 return true;
             };

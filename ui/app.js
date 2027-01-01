@@ -130,7 +130,7 @@ function render() {
   $('branchFilter').innerHTML = option('', '全部分支') + names.map(name => option(name)).join('');
   $('branchFilter').value = names.includes(filter) ? filter : '';
   $('legend').innerHTML = [names.includes('main') ? 'main' : '', names.some(name => name !== 'main') ? '其他分支' : ''].filter(Boolean).map(name => '<span><i class="' + (name === 'main' ? 'lane-main' : 'lane-other') + '"></i>' + name + '</span>').join('');
-  const remote = state.status?.remoteUrl;
+  const remote = cleanPath(state.status?.remoteUrl);
   $('remoteTitle').textContent = remote ? '已关联远程仓库' : '尚未关联远程仓库';
   $('remoteDetail').textContent = remote || '选择本机同步目录';
   $('remoteDetail').title = remote || '';

@@ -1,7 +1,7 @@
 use crate::{
     Error, Result,
     json::{J, n, obj, parse, s},
-    store::{array, field, read_json, token},
+    store::{array, field, read_json, read_shared, token},
 };
 use std::{
     collections::BTreeMap,
@@ -540,7 +540,7 @@ impl Server {
         if crate::digest::sha(&before) != digest {
             return Err(Response::error(500, "Snapshot digest mismatch"));
         }
-        let after = fs::read(&disk).map_err(|error| core_error(error.into()))?;
+        let after = read_shared(&disk).map_err(core_error)?;
         let ext = disk
             .extension()
             .and_then(|v| v.to_str())

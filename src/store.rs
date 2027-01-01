@@ -35,6 +35,34 @@ pub fn id() -> String {
 pub fn read_json(path: &Path) -> Result<J> {
     parse(&fs::read_to_string(path)?).ok_or_else(|| Error::integrity("Invalid repository JSON"))
 }
+pub fn read_shared(path: &Path) -> Result<Vec<u8>> {
+    Ok(read_shared_io(path)?)
+}
+pub fn read_shared_optional(path: &Path) -> Result<Option<Vec<u8>>> {
+    match read_shared_io(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+fn read_shared_io(path: &Path) -> std::io::Result<Vec<u8>> {
+    #[cfg(windows)]
+    {
+        use std::{io::Read, os::windows::fs::OpenOptionsExt};
+
+        let mut file = OpenOptions::new()
+            .read(true)
+            .share_mode(0x00000001 | 0x00000002 | 0x00000004)
+            .open(path)?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        Ok(bytes)
+    }
+    #[cfg(not(windows))]
+    {
+        fs::read(path)
+    }
+}
 pub fn array(value: J) -> Result<Vec<J>> {
     if let J::Arr(values) = value {
         Ok(values)
@@ -330,12 +358,12 @@ pub fn restore(path: &Path, original: &[u8], target: &[u8]) -> Result<()> {
     })?;
     let mut current = Vec::new();
     std::io::Read::read_to_end(&mut original_file, &mut current)?;
-    if current != original || fs::read(path)? != original {
+    if current != original || read_shared(path)? != original {
         return Err(Error::busy("Disk changed; create another preview"));
     }
     fs::rename(&tmp.0, path)
         .map_err(|error| Error::busy(format!("Replacement refused: {error}")))?;
-    let actual = fs::read(path)
+    let actual = read_shared(path)
         .map_err(|_| Error::integrity("Restored file cannot be read; backup preserved"))?;
     if sha(&actual) != sha(target) || actual != target {
         return Err(Error::integrity(
