@@ -1,6 +1,8 @@
+mod branch;
 mod diff;
 mod digest;
 mod json;
+mod remote;
 mod store;
 
 use digest::sha;
@@ -44,12 +46,21 @@ struct Args {
 impl Args {
     fn parse(raw: &[String]) -> Result<Self> {
         let mut args = raw.iter().filter(|arg| arg.as_str() != "--json");
-        let command = args
+        let mut command = args
             .next()
             .ok_or_else(|| Error::args("Missing command"))?
             .clone();
+        if matches!(command.as_str(), "branch" | "remote") {
+            let sub = args
+                .next()
+                .ok_or_else(|| Error::args("Missing subcommand"))?;
+            command = format!("{command} {sub}");
+        }
         let allowed: &[&str] = match command.as_str() {
-            "init" | "add" | "status" | "log" => &[],
+            "init" | "add" | "status" | "log" | "list" | "branch list" | "remote push"
+            | "remote pull" => &[],
+            "branch create" | "branch switch" | "branch delete" => &["--name"],
+            "remote set" => &["--url"],
             "commit" => &["-m", "--expected-head", "--author"],
             "diff" => &["--from", "--to"],
             "export" => &["--rev", "--out"],
@@ -63,7 +74,10 @@ impl Args {
             closed: false,
         };
         while let Some(arg) = args.next() {
-            if arg == "--assume-closed" && result.command == "restore" && !result.closed {
+            if arg == "--assume-closed"
+                && matches!(result.command.as_str(), "restore" | "branch switch")
+                && !result.closed
+            {
                 result.closed = true;
             } else if allowed.contains(&arg.as_str()) || arg == "--workspace" {
                 let value = args
@@ -74,7 +88,7 @@ impl Args {
                     return Err(Error::args(format!("Duplicate {arg}")));
                 }
             } else if arg.starts_with('-')
-                || result.command == "init"
+                || matches!(result.command.as_str(), "init" | "list")
                 || result.file.replace(arg.clone()).is_some()
             {
                 return Err(Error::args(format!("Unexpected argument: {arg}")));
@@ -86,6 +100,12 @@ impl Args {
             }
             "commit" => {
                 result.require("-m")?;
+            }
+            "branch create" | "branch switch" | "branch delete" => {
+                result.require("--name")?;
+            }
+            "remote set" => {
+                result.require("--url")?;
             }
             "diff" => {
                 result.require("--from")?;
@@ -99,7 +119,7 @@ impl Args {
             }
             _ => {}
         }
-        if result.command != "init" && result.file.is_none() {
+        if !matches!(result.command.as_str(), "init" | "list") && result.file.is_none() {
             return Err(Error::args("Missing document path"));
         }
         Ok(result)
@@ -169,21 +189,30 @@ fn run(args: Args) -> Result<J> {
     if args.command == "init" {
         return Ok(obj([("workspace", s(utf8(&repo.root)?))]));
     }
-    let (path, present) = resolve_document(
-        &repo.root.join(args.file.as_deref().unwrap()),
-        matches!(args.command.as_str(), "log" | "export" | "restore"),
-    )?;
-    if !path.starts_with(&repo.root) || path.starts_with(&repo.dir) || (present && !path.is_file())
-    {
-        return Err(Error::args(
-            "Document must be a regular file inside the workspace and outside .officegit",
-        ));
-    }
-    let path_text = utf8(&path)?;
+    let resolved = args
+        .file
+        .as_deref()
+        .map(|file| {
+            let (path, present) = resolve_document(
+                &repo.root.join(file),
+                !matches!(args.command.as_str(), "add" | "commit" | "diff"),
+            )?;
+            if !path.starts_with(&repo.root)
+                || path.starts_with(&repo.dir)
+                || (present && !path.is_file())
+            {
+                return Err(Error::args(
+                    "Document must be a regular file inside the workspace and outside .officegit",
+                ));
+            }
+            Ok((path, present))
+        })
+        .transpose()?;
+    let path_text = resolved.as_ref().map(|(path, _)| utf8(path)).transpose()?;
     let mut paths = BTreeSet::new();
     let mut ids = BTreeSet::new();
     let mut document = None;
-    for entry in &registry {
+    for (index, entry) in registry.iter().enumerate() {
         let registered = field(entry, "path")?;
         let doc_id = field(entry, "documentId")?;
         if !token(doc_id)
@@ -194,65 +223,102 @@ fn run(args: Args) -> Result<J> {
         {
             return Err(Error::integrity("Invalid or duplicated registry record"));
         }
-        if registered == path_text {
-            document = Some(entry);
+        remote::url(entry)?;
+        if Some(registered) == path_text {
+            document = Some(index);
         }
     }
+    if args.command == "list" {
+        let mut documents = Vec::new();
+        for entry in &registry {
+            let doc_id = field(entry, "documentId")?;
+            let registered = field(entry, "path")?;
+            let path = Path::new(registered);
+            validate_registered_path(&repo, path)?;
+            let history = store::read_history(&history_path(&repo, doc_id), doc_id)?;
+            let branches = branch::Branches::load(&repo, doc_id, &history)?;
+            let baseline = field(
+                branch::record(&history, entry, branches.head()),
+                "digest_sha256",
+            )?;
+            documents.push(obj([
+                ("documentId", s(doc_id)),
+                ("path", s(registered)),
+                ("branch", s(&branches.current)),
+                ("head", branches.head().clone()),
+                ("diskState", s(disk_state(path, baseline)?)),
+            ]));
+        }
+        return Ok(obj([("documents", J::Arr(documents))]));
+    }
+    let (path, present) = resolved.unwrap();
+    let path_text = utf8(&path)?;
     if args.command == "add" {
         if document.is_some() {
             return Err(Error::args("Document already registered"));
         }
         let bytes = fs::read(&path)?;
         let doc_id = id();
+        let digest = sha(&bytes);
         let entry = obj([
             ("documentId", s(&doc_id)),
             ("path", s(path_text)),
-            ("digest_sha256", s(sha(&bytes))),
+            ("digest_sha256", s(&digest)),
             ("size_bytes", n(bytes.len())),
         ]);
-        store::init_history(
-            &repo.dir.join("revisions").join(format!("{doc_id}.json")),
-            &doc_id,
-        )?;
+        repo.snapshot(&bytes, &digest)?;
+        store::init_history(&history_path(&repo, &doc_id), &doc_id)?;
+        branch::Branches::main(J::Null).save(&repo, &doc_id)?;
         registry.push(entry.clone());
         save(&registry_path, &J::Arr(registry))?;
         return Ok(entry);
     }
-    let Some(document) = document else {
+    let Some(index) = document else {
         if args.command == "status" {
-            return Ok(status(J::Null, J::Null, "untracked"));
+            return Ok(status(J::Null, J::Null, "untracked", J::Null, J::Null));
         }
         return Err(Error::args("Document is not registered"));
     };
+    if args.command == "remote set" {
+        let url = remote::resolve(&repo, args.require("--url")?)?;
+        let url = utf8(&url)?;
+        let J::Obj(entry) = &mut registry[index] else {
+            unreachable!()
+        };
+        entry.insert("remoteUrl".into(), s(url));
+        save(&registry_path, &J::Arr(registry))?;
+        return Ok(obj([("remoteUrl", s(url))]));
+    }
+    let document = &registry[index];
     let doc_id = field(document, "documentId")?;
-    let history_path = repo.dir.join("revisions").join(format!("{doc_id}.json"));
+    let history_path = history_path(&repo, doc_id);
     let mut history = store::read_history(&history_path, doc_id)?;
-    let mut head = J::Null;
-    let mut revisions = BTreeSet::new();
-    for revision in &history {
-        let rev = field(revision, "rev_id")?;
-        if !token(rev)
-            || !token(field(revision, "digest_sha256")?)
-            || !revisions.insert(rev)
-            || revision.get("parent") != Some(&head)
-            || revision.get("size_bytes").and_then(J::uint).is_none()
-            || revision.get("timestamp").and_then(J::uint).is_none()
-        {
-            return Err(Error::integrity("Invalid revision chain"));
-        }
-        field(revision, "author")?;
-        field(revision, "message")?;
-        head = s(rev);
+    let mut branches = branch::Branches::load(&repo, doc_id, &history)?;
+    let head = branches.head().clone();
+    if args.command.starts_with("branch ") {
+        return branch::run(&args, &repo, &path, document, &history, branches);
+    }
+    if matches!(args.command.as_str(), "remote push" | "remote pull") {
+        return remote::sync(
+            &repo,
+            document,
+            &history_path,
+            history,
+            &branches,
+            args.command == "remote push",
+        );
     }
     match args.command.as_str() {
         "status" => {
-            let baseline = field(history.last().unwrap_or(document), "digest_sha256")?;
-            let disk = if sha(&fs::read(path)?) == baseline {
-                "clean"
-            } else {
-                "modified"
-            };
-            Ok(status(s(doc_id), head, disk))
+            let baseline = field(branch::record(&history, document, &head), "digest_sha256")?;
+            let disk = disk_state(&path, baseline)?;
+            Ok(status(
+                s(doc_id),
+                head,
+                disk,
+                s(&branches.current),
+                remote::url(document)?.map_or(J::Null, s),
+            ))
         }
         "commit" => {
             if let Some(expected) = args.get("--expected-head") {
@@ -274,6 +340,7 @@ fn run(args: Args) -> Result<J> {
             let revision = obj([
                 ("rev_id", s(id())),
                 ("parent", head),
+                ("branch", s(&branches.current)),
                 ("timestamp", n(now())),
                 ("author", s(args.get("--author").unwrap_or("local"))),
                 ("message", s(args.require("-m")?)),
@@ -281,8 +348,16 @@ fn run(args: Args) -> Result<J> {
                 ("size_bytes", n(bytes.len())),
             ]);
             repo.snapshot(&bytes, &digest)?;
+            branches.ensure_saved(&repo, doc_id)?;
             history.push(revision.clone());
+            branches.heads.insert(
+                branches.current.clone(),
+                revision.get("rev_id").unwrap().clone(),
+            );
+            let metadata = branch::Branches::path(&repo, doc_id)?;
+            let refs = store::stage(&metadata, branches.data().to_string().as_bytes())?;
             store::save_history(&history_path, doc_id, history)?;
+            refs.install(&metadata)?;
             Ok(revision)
         }
         "log" => Ok(obj([
@@ -397,10 +472,46 @@ fn run(args: Args) -> Result<J> {
         _ => unreachable!(),
     }
 }
-fn status(document: J, head: J, disk: &str) -> J {
+fn history_path(repo: &Repo, doc_id: &str) -> PathBuf {
+    repo.dir.join("revisions").join(format!("{doc_id}.json"))
+}
+
+fn validate_registered_path(repo: &Repo, path: &Path) -> Result<()> {
+    let relative = path
+        .strip_prefix(&repo.root)
+        .map_err(|_| Error::integrity("Registry path is outside the workspace"))?;
+    if relative.as_os_str().is_empty()
+        || path.starts_with(&repo.dir)
+        || !relative
+            .components()
+            .all(|item| matches!(item, Component::Normal(_)))
+    {
+        return Err(Error::integrity("Invalid registry path"));
+    }
+    let (resolved, present) = resolve_document(path, true)?;
+    if resolved != path || (present && !resolved.is_file()) {
+        return Err(Error::integrity(
+            "Registry path no longer identifies the original location",
+        ));
+    }
+    Ok(())
+}
+
+fn disk_state(path: &Path, baseline: &str) -> Result<&'static str> {
+    match fs::read(path) {
+        Ok(bytes) if sha(&bytes) == baseline => Ok("clean"),
+        Ok(_) => Ok("modified"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok("missing"),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn status(document: J, head: J, disk: &str, branch: J, remote: J) -> J {
     obj([
         ("documentId", document),
         ("head", head),
+        ("branch", branch),
+        ("remoteUrl", remote),
         ("diskState", s(disk)),
         ("memoryState", s("unknown")),
         ("canOverwrite", J::Bool(false)),

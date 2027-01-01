@@ -4,6 +4,7 @@ use crate::{
     json::{J, obj, parse, s},
 };
 use std::{
+    collections::BTreeMap,
     fs::{self, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
@@ -54,13 +55,13 @@ pub fn token(value: &str) -> bool {
             .all(|byte| matches!(byte,b'0'..=b'9'|b'a'..=b'f'))
 }
 
-struct OwnedPath(PathBuf);
+pub(crate) struct OwnedPath(PathBuf);
 impl Drop for OwnedPath {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.0);
     }
 }
-fn stage(path: &Path, bytes: &[u8]) -> Result<OwnedPath> {
+pub(crate) fn stage(path: &Path, bytes: &[u8]) -> Result<OwnedPath> {
     let tmp = path.with_file_name(format!(".officegit-{}.tmp", id()));
     let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
     let guard = OwnedPath(tmp);
@@ -69,9 +70,13 @@ fn stage(path: &Path, bytes: &[u8]) -> Result<OwnedPath> {
     Ok(guard)
 }
 pub fn replace(path: &Path, bytes: &[u8]) -> Result<()> {
-    let tmp = stage(path, bytes)?;
-    fs::rename(&tmp.0, path)?;
-    Ok(())
+    stage(path, bytes)?.install(path)
+}
+impl OwnedPath {
+    pub(crate) fn install(self, path: &Path) -> Result<()> {
+        fs::rename(&self.0, path)?;
+        Ok(())
+    }
 }
 pub fn publish(path: &Path, bytes: &[u8]) -> Result<()> {
     let tmp = stage(path, bytes)?;
@@ -87,7 +92,7 @@ pub fn save(path: &Path, value: &J) -> Result<()> {
     replace(path, value.to_string().as_bytes())
 }
 
-fn history_index(doc_id: &str, revisions: Vec<J>) -> J {
+pub fn history_index(doc_id: &str, revisions: Vec<J>) -> J {
     let revisions = J::Arr(revisions);
     let digest = sha(revisions.to_string().as_bytes());
     obj([
@@ -122,7 +127,10 @@ pub fn read_history(path: &Path, doc_id: &str) -> Result<Vec<J>> {
     if !metadata.file_type().is_file() {
         return Err(Error::integrity("History index must be a regular file"));
     }
-    let index = read_json(path)?;
+    decode_history(read_json(path)?, doc_id)
+}
+
+pub fn decode_history(index: J, doc_id: &str) -> Result<Vec<J>> {
     match index {
         J::Arr(revisions) if !revisions.is_empty() => Ok(revisions),
         J::Arr(_) => Err(Error::integrity("Unverified empty history index")),
@@ -144,6 +152,50 @@ pub fn read_history(path: &Path, doc_id: &str) -> Result<Vec<J>> {
     }
 }
 
+pub fn revision_index(history: &[J]) -> Result<BTreeMap<&str, &J>> {
+    let mut revisions = BTreeMap::new();
+    for revision in history {
+        let rev = field(revision, "rev_id")?;
+        let valid_parent = match revision.get("parent") {
+            Some(J::Null) => true,
+            Some(J::Str(parent)) => revisions.contains_key(parent.as_str()),
+            _ => false,
+        };
+        if !token(rev)
+            || !token(field(revision, "digest_sha256")?)
+            || !valid_parent
+            || revisions.insert(rev, revision).is_some()
+            || revision.get("size_bytes").and_then(J::uint).is_none()
+            || revision.get("timestamp").and_then(J::uint).is_none()
+            || revision
+                .get("branch")
+                .is_some_and(|name| !name.str().is_some_and(crate::branch::valid_name))
+        {
+            return Err(Error::integrity("Invalid revision graph"));
+        }
+        field(revision, "author")?;
+        field(revision, "message")?;
+    }
+    Ok(revisions)
+}
+
+pub fn optional_json(path: &Path) -> Result<Option<J>> {
+    if optional_file(path)? {
+        read_json(path).map(Some)
+    } else {
+        Ok(None)
+    }
+}
+
+fn optional_file(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_file() && !is_reparse(&metadata) => Ok(true),
+        Ok(_) => Err(Error::integrity("Expected a regular repository file")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
 pub struct Repo {
     pub root: PathBuf,
     pub dir: PathBuf,
@@ -151,7 +203,10 @@ pub struct Repo {
 }
 impl Repo {
     pub fn open(root: PathBuf, init: bool) -> Result<Self> {
-        let dir = root.join(".officegit");
+        Self::open_at(root, ".officegit", init)
+    }
+    pub fn open_at(root: PathBuf, name: &str, init: bool) -> Result<Self> {
+        let dir = root.join(name);
         if init {
             mkdir(&dir)?;
         }
@@ -189,20 +244,41 @@ impl Repo {
         }
         Ok(result)
     }
+    pub fn metadata_dir(&self, name: &str, create: bool) -> Result<PathBuf> {
+        let path = self.dir.join(name);
+        if create {
+            mkdir(&path)?;
+        }
+        if !create
+            && fs::symlink_metadata(&path)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        {
+            return Ok(path);
+        }
+        local_dir(&path)?;
+        Ok(path)
+    }
     pub fn object(&self, digest: &str) -> Result<Vec<u8>> {
         if !token(digest) {
             return Err(Error::integrity("Invalid digest"));
         }
-        let bytes = fs::read(self.dir.join("objects").join(digest))
-            .map_err(|_| Error::integrity("Missing or unreadable snapshot"))?;
+        let path = self.dir.join("objects").join(digest);
+        if !optional_file(&path)? {
+            return Err(Error::integrity("Missing snapshot"));
+        }
+        let bytes =
+            fs::read(path).map_err(|_| Error::integrity("Missing or unreadable snapshot"))?;
         if sha(&bytes) != digest {
             return Err(Error::integrity("Snapshot digest mismatch"));
         }
         Ok(bytes)
     }
     pub fn snapshot(&self, bytes: &[u8], digest: &str) -> Result<()> {
+        if !token(digest) || sha(bytes) != digest {
+            return Err(Error::integrity("Invalid snapshot digest"));
+        }
         let path = self.dir.join("objects").join(digest);
-        if !path.try_exists()? {
+        if !optional_file(&path)? {
             let tmp = stage(&path, bytes)?;
             fs::rename(&tmp.0, &path)?;
         }
@@ -221,17 +297,21 @@ fn mkdir(path: &Path) -> Result<()> {
 }
 fn local_dir(path: &Path) -> Result<()> {
     let metadata = fs::symlink_metadata(path)?;
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if metadata.file_attributes() & 0x400 != 0 {
-            return Err(Error::integrity("Repository directory is a reparse point"));
-        }
-    }
-    if !metadata.file_type().is_dir() {
+    if !metadata.file_type().is_dir() || is_reparse(&metadata) {
         return Err(Error::integrity("Invalid repository directory"));
     }
     Ok(())
+}
+fn is_reparse(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        metadata.file_attributes() & 0x400 != 0
+    }
+    #[cfg(not(windows))]
+    {
+        metadata.file_type().is_symlink()
+    }
 }
 pub fn restore(path: &Path, original: &[u8], target: &[u8]) -> Result<()> {
     let tmp = stage(path, target)?;
