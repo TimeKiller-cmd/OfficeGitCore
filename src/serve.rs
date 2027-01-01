@@ -42,6 +42,14 @@ pub fn run(args: &[String]) -> Result<()> {
         .parse::<u16>()
         .map_err(|_| Error::args("Invalid port"))?;
     let exe = env::current_exe()?;
+    if !workspace.join(".officegit").join("registry.json").is_file() {
+        let _ = Command::new(&exe)
+            .args(["init", "--workspace"])
+            .arg(&workspace)
+            .arg("--json")
+            .stdin(Stdio::null())
+            .output();
+    }
     let ui = match options.get("--ui-dir") {
         Some(value) => Some(PathBuf::from(value)),
         None => [exe.with_file_name("ui"), env::current_dir()?.join("ui")]
@@ -532,7 +540,26 @@ impl Server {
         if crate::digest::sha(&before) != digest {
             return Err(Response::error(500, "Snapshot digest mismatch"));
         }
-        let after = fs::read(disk).map_err(|error| core_error(error.into()))?;
+        let after = fs::read(&disk).map_err(|error| core_error(error.into()))?;
+        let ext = disk
+            .extension()
+            .and_then(|v| v.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if matches!(ext.as_str(), "xlsx" | "pptx" | "vsdx") {
+            let (format, changes, unsupported) =
+                crate::diff::compare_bytes(&disk, &before, &after).map_err(core_error)?;
+            let changed = matches!(&changes, J::Arr(items) if !items.is_empty());
+            return Ok(Response::json(
+                200,
+                success(obj([
+                    ("changed", J::Bool(changed)),
+                    ("changes", changes),
+                    ("unsupported", unsupported),
+                    ("format", s(format)),
+                ])),
+            ));
+        }
         let (format, changes) = compare_working(&before, &after);
         Ok(Response::json(
             200,

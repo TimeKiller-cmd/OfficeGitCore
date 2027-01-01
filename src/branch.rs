@@ -9,11 +9,17 @@ pub struct Branches {
 pub fn valid_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 128
-        && name.as_bytes()[0].is_ascii_alphanumeric()
+        && !name.starts_with('/')
+        && !name.ends_with('/')
+        && !name.contains("//")
         && !name.contains("..")
-        && name
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+        && name.split('/').all(|seg| {
+            !seg.is_empty()
+                && seg.as_bytes()[0].is_ascii_alphanumeric()
+                && seg
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+        })
 }
 
 impl Branches {

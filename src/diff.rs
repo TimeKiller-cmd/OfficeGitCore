@@ -10,13 +10,12 @@ use std::{
     process::{Command, Stdio},
 };
 
-struct Snapshot<'a> {
-    digest: &'a str,
+struct Snapshot {
     bytes: Vec<u8>,
 }
 
-impl<'a> Snapshot<'a> {
-    fn load(repo: &Repo, history: &'a [J], rev: &str) -> Result<Self> {
+impl Snapshot {
+    fn load(repo: &Repo, history: &[J], rev: &str) -> Result<Self> {
         let revision = history
             .iter()
             .find(|item| item.get("rev_id").and_then(J::str) == Some(rev))
@@ -26,15 +25,38 @@ impl<'a> Snapshot<'a> {
         if revision.get("size_bytes").and_then(J::uint) != Some(bytes.len() as u64) {
             return Err(Error::integrity("Snapshot size mismatch"));
         }
-        Ok(Self { digest, bytes })
+        Ok(Self { bytes })
     }
+}
 
-    fn summary(&self) -> J {
-        obj([
-            ("digest_sha256", s(self.digest)),
-            ("size_bytes", n(self.bytes.len())),
-        ])
+pub fn compare_bytes(path: &Path, before: &[u8], after: &[u8]) -> Result<(String, J, J)> {
+    let extension = path
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let adapter = match extension.as_str() {
+        "xlsx" => Some(include_bytes!("../adapters/excel/excel_diff.py").as_slice()),
+        "pptx" => Some(include_bytes!("../adapters/ppt/ppt_diff.py").as_slice()),
+        "vsdx" => Some(include_bytes!("../adapters/visio/visio_diff.py").as_slice()),
+        _ => None,
+    };
+    if let Some(script) = adapter {
+        let (changes, unsupported) = semantic(&extension, script, before, after)?;
+        return Ok((extension, changes, unsupported));
     }
+    let changes = if before == after {
+        vec![]
+    } else {
+        vec![obj([
+            ("type", s("byte_change")),
+            ("before", obj([("digest_sha256", s(crate::digest::sha(before))), ("size_bytes", n(before.len()))])),
+            ("after", obj([("digest_sha256", s(crate::digest::sha(after))), ("size_bytes", n(after.len()))])),
+            ("confidence", s("high")),
+            ("evidence", s("snapshot_bytes")),
+        ])]
+    };
+    Ok(("binary".to_string(), J::Arr(changes), J::Arr(vec![s("semantic_diff")])))
 }
 
 pub fn compare(
@@ -47,34 +69,7 @@ pub fn compare(
 ) -> Result<J> {
     let before = Snapshot::load(repo, history, from)?;
     let after = Snapshot::load(repo, history, to)?;
-    let extension = path
-        .extension()
-        .and_then(|value| value.to_str())
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    let adapter = match extension.as_str() {
-        "xlsx" => Some(include_bytes!("../adapters/excel/excel_diff.py").as_slice()),
-        "pptx" => Some(include_bytes!("../adapters/ppt/ppt_diff.py").as_slice()),
-        "vsdx" => Some(include_bytes!("../adapters/visio/visio_diff.py").as_slice()),
-        _ => None,
-    };
-    let (format, changes, unsupported) = if let Some(script) = adapter {
-        let (changes, unsupported) = semantic(&extension, script, &before.bytes, &after.bytes)?;
-        (extension.as_str(), changes, unsupported)
-    } else {
-        let changes = if before.bytes == after.bytes {
-            vec![]
-        } else {
-            vec![obj([
-                ("type", s("byte_change")),
-                ("before", before.summary()),
-                ("after", after.summary()),
-                ("confidence", s("high")),
-                ("evidence", s("snapshot_bytes")),
-            ])]
-        };
-        ("binary", J::Arr(changes), J::Arr(vec![s("semantic_diff")]))
-    };
+    let (format, changes, unsupported) = compare_bytes(path, &before.bytes, &after.bytes)?;
     Ok(obj([
         ("documentId", s(document_id)),
         ("from", s(from)),
