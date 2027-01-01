@@ -578,15 +578,19 @@ public static class Probe
                 try
                 {
                     XNamespace ns = "http://schemas.microsoft.com/office/2006/01/customui";
-                    callbacks = XDocument.Parse(Marshal.PtrToStringBSTR(xml)).Descendants(ns + "button")
+                    var ribbonXml = XDocument.Parse(Marshal.PtrToStringBSTR(xml));
+                    Require(ribbonXml.Descendants(ns + "group").Select(group => (string)group.Attribute("label"))
+                        .SequenceEqual(new[] { "提交与审阅", "分支", "历史旧版", "项目管理", "远程协作", "设置" }), "Ribbon XML group labels");
+                    callbacks = ribbonXml.Descendants(ns + "button")
                         .Select(button => (string)button.Attribute("onAction")).ToArray();
                 }
                 finally { Marshal.FreeBSTR(xml); }
             }
             finally { Marshal.Release(ribbonEntry); }
 
-            var expected = new[] { "OnCommit", "OnHistory", "OnRefresh" };
-            Require(callbacks.SequenceEqual(expected), "Ribbon XML button actions");
+            var expected = new[] { "OnCommit", "OnHistory", "OnRefresh", "OnOpenGraph" };
+            Require(callbacks.SequenceEqual(new[] { "OnCommit", "OnHistory", "OnHistory", "OnOpenGraph", "OnRefresh" }),
+                "Ribbon XML button actions");
             var dispatch = Query(unknown, new Guid("00020400-0000-0000-C000-000000000046"), "default IDispatch");
             try
             {

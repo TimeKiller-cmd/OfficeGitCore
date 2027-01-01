@@ -9,11 +9,15 @@
 ~~~powershell
 New-Item -ItemType Directory -Force bin | Out-Null
 $csc = 'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe'
-& $csc /nologo /target:library /platform:anycpu /langversion:5 /codepage:65001 /warn:4 /warnaserror+ /out:bin\OfficeGit.ExcelAddin.dll /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:Microsoft.CSharp.dll /r:System.Web.Extensions.dll Connect.cs HistoryPaneControl.cs OfficeGitBridge.cs
+& $csc /nologo /target:library /platform:anycpu /langversion:5 /codepage:65001 /warn:4 /warnaserror+ /out:bin\OfficeGit.ExcelAddin.dll /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:Microsoft.CSharp.dll /r:System.Web.Extensions.dll Connect.cs HistoryPaneControl.cs OfficeGitBridge.cs ServeHost.cs
 if ($LASTEXITCODE -ne 0) { throw "编译失败：$LASTEXITCODE" }
 ~~~
 
 也可使用本机 MSBuild 构建项目文件；该方式需要已安装 .NET Framework 4.8 Targeting Pack。
+
+## 在浏览器查看完整提交图
+
+在「历史旧版」选择「在浏览器打开完整提交图」，或在已登记工作簿的侧栏点击「完整提交图」。这需要支持 `serve` 的 `officegit.exe`。加载项在当前工作区启动回环服务；切换工作区打开图、卸载加载项或退出 Excel 时，原服务会停止。浏览器地址只传工作簿路径，不传启动令牌。旧版 CLI 不提供分支字段时，侧栏显示「未提供」。
 
 ## 离线 COM 验证
 
@@ -32,7 +36,7 @@ New-Item -ItemType Directory -Force -Path $evidence | Out-Null
 $env:TEMP = $evidence
 $env:TMP = $evidence
 $addin = Join-Path $evidence 'OfficeGit.ExcelAddin.dll'
-& $csc /nologo /target:library /platform:anycpu /langversion:5 /codepage:65001 /warn:4 /warnaserror+ /out:$addin /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:Microsoft.CSharp.dll /r:System.Web.Extensions.dll Connect.cs HistoryPaneControl.cs OfficeGitBridge.cs
+& $csc /nologo /target:library /platform:anycpu /langversion:5 /codepage:65001 /warn:4 /warnaserror+ /out:$addin /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:Microsoft.CSharp.dll /r:System.Web.Extensions.dll Connect.cs HistoryPaneControl.cs OfficeGitBridge.cs ServeHost.cs
 if ($LASTEXITCODE -ne 0) { throw "加载项编译失败：$LASTEXITCODE" }
 foreach ($arch in @('x86', 'x64')) {
     $probe = Join-Path $evidence "Probe-$arch.exe"

@@ -106,14 +106,14 @@ namespace OfficeGit.ExcelAddin
             return data;
         }
 
-        private static string FindWorkspace(string path)
+        internal static string FindWorkspace(string path)
         {
             for (var directory = new DirectoryInfo(Path.GetDirectoryName(path)); directory != null; directory = directory.Parent)
                 if (Directory.Exists(Path.Combine(directory.FullName, ".officegit"))) return directory.FullName;
             throw new DirectoryNotFoundException("未找到 OfficeGit 工作区。请先初始化工作区并登记工作簿。");
         }
 
-        private static string FindExecutable()
+        internal static string FindExecutable()
         {
             string configured = Environment.GetEnvironmentVariable("OFFICEGIT_BIN");
             if (!string.IsNullOrWhiteSpace(configured))
@@ -140,7 +140,7 @@ namespace OfficeGit.ExcelAddin
                     (path[2] == '\\' || path[2] == '/'));
         }
 
-        private static string Quote(string value)
+        internal static string Quote(string value)
         {
             var result = new StringBuilder().Append('"');
             int slashes = 0;

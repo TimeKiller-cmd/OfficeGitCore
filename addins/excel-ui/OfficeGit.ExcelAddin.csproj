@@ -21,6 +21,7 @@
   </ItemGroup>
   <ItemGroup>
     <Compile Include="OfficeGitBridge.cs" />
+    <Compile Include="ServeHost.cs" />
     <Compile Include="HistoryPaneControl.cs" />
     <Compile Include="Connect.cs" />
   </ItemGroup>
