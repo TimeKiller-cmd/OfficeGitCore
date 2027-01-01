@@ -136,7 +136,9 @@ namespace OfficeGit.PptAddin
             if (web != null && host != null && host.IsRunning && string.Equals(webPath, path, StringComparison.OrdinalIgnoreCase)) return;
             CloseWeb();
             var type = LoadWebType();
-            string workspace = OfficeGitBridge.FindWorkspace(path);
+            string workspace;
+            try { workspace = OfficeGitBridge.FindWorkspace(path); }
+            catch (InvalidOperationException) { workspace = Path.GetDirectoryName(path); }
             web = (Control)Activator.CreateInstance(type);
             web.Dock = DockStyle.Fill;
             var creation = type.GetProperty("CreationProperties");
@@ -176,7 +178,7 @@ namespace OfficeGit.PptAddin
         }
 
         private const string RibbonAdapter = @"(() => {
-            if (!document.body.classList.contains('embed') || !document.getElementById('commitGraph')) return false;
+            if (!document.getElementById('commitGraph')) return false;
             const nativeAction = window.officeGitRibbonAction;
             window.officeGitRibbonAction = action => {
                 const byId = id => document.getElementById(id);
@@ -185,7 +187,7 @@ namespace OfficeGit.PptAddin
                 switch (action) {
                     case 'commit': byId('commitCta').scrollIntoView({block:'nearest'}); invoke('compose', byId('commitCta')); break;
                     case 'branch': byId('activeBranch').focus(); break;
-                    case 'history': byId('commitGraph').scrollIntoView({block:'start'}); break;
+                    case 'history': document.querySelector('.pane-scroll')?.scrollTo({top:0}); break;
                     case 'refresh': invoke('refresh', byId('refresh')); break;
                     case 'remote': byId('remoteButton').focus(); break;
                     case 'settings': invoke('settings', document.querySelector('[data-action=settings]')); break;

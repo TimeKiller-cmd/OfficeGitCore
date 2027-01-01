@@ -93,23 +93,23 @@ namespace OfficeGit.ExcelAddin
             return @"<customUI xmlns=""http://schemas.microsoft.com/office/2006/01/customui""><ribbon><tabs>
   <tab id=""OfficeGitTab"" label=""OfficeGit"">
   <group id=""OfficeGitReviewGroup"" label=""提交与审阅"">
-    <button id=""OfficeGitCommit"" label=""提交版本"" onAction=""OnCommit"" />
+    <button id=""OfficeGitCommit"" label=""提交版本"" size=""large"" imageMso=""FileSaveAs"" onAction=""OnCommit"" />
   </group>
   <group id=""OfficeGitBranchGroup"" label=""分支"">
-    <button id=""OfficeGitBranch"" label=""查看当前分支"" onAction=""OnHistory"" />
+    <button id=""OfficeGitBranch"" label=""查看当前分支"" size=""large"" imageMso=""OutlineShowDetail"" onAction=""OnHistory"" />
   </group>
   <group id=""OfficeGitHistoryGroup"" label=""历史旧版"">
-    <button id=""OfficeGitHistory"" label=""提交历史"" onAction=""OnHistory"" />
-    <button id=""OfficeGitGraph"" label=""完整提交图"" onAction=""OnOpenGraph"" />
+    <button id=""OfficeGitHistory"" label=""提交历史"" size=""large"" imageMso=""ReviewTrackChanges"" onAction=""OnHistory"" />
+    <button id=""OfficeGitGraph"" label=""完整提交图"" size=""large"" imageMso=""ChartTypeLineInsertGallery"" onAction=""OnOpenGraph"" />
   </group>
   <group id=""OfficeGitProjectGroup"" label=""项目管理"">
-    <button id=""OfficeGitRefresh"" label=""刷新工作簿状态"" onAction=""OnRefresh"" />
+    <button id=""OfficeGitRefresh"" label=""刷新工作簿状态"" size=""large"" imageMso=""RefreshAll"" onAction=""OnRefresh"" />
   </group>
   <group id=""OfficeGitRemoteGroup"" label=""远程协作"">
-    <button id=""OfficeGitRemote"" label=""远程仓库"" onAction=""OnRemote"" />
+    <button id=""OfficeGitRemote"" label=""远程仓库"" size=""large"" imageMso=""WebPagePreview"" onAction=""OnRemote"" />
   </group>
   <group id=""OfficeGitSettingsGroup"" label=""设置"">
-    <button id=""OfficeGitSettings"" label=""连接设置"" onAction=""OnSettings"" />
+    <button id=""OfficeGitSettings"" label=""连接设置"" size=""large"" imageMso=""FileProperties"" onAction=""OnSettings"" />
   </group>
   </tab>
 </tabs></ribbon></customUI>";
@@ -146,7 +146,7 @@ namespace OfficeGit.ExcelAddin
                 }
                 if (pane == null)
                 {
-                    pane = factory.CreateCTP(PaneProgId, "OfficeGit 提交历史", window);
+                    pane = factory.CreateCTP(PaneProgId, "OfficeGit 提交图", window);
                     pane.DockPosition = MsoCTPDockPosition.msoCTPDockPositionRight;
                     pane.DockPositionRestrict = MsoCTPDockPositionRestrict.msoCTPDockPositionRestrictNoChange;
                     pane.Width = 410;

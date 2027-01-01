@@ -24,8 +24,10 @@ namespace OfficeGit.VisioAddin
         internal ServeHost(string workspace)
         {
             Workspace = workspace;
-            var start = new ProcessStartInfo(OfficeGitBridge.FindExecutable(),
-                "serve --workspace " + OfficeGitBridge.Quote(workspace) + " --port 0")
+            string uiDir = FindUiDirectory();
+            string cmdArgs = "serve --workspace " + OfficeGitBridge.Quote(workspace) + " --port 0"
+                + (uiDir != null ? " --ui-dir " + OfficeGitBridge.Quote(uiDir) : "");
+            var start = new ProcessStartInfo(OfficeGitBridge.FindExecutable(), cmdArgs)
             {
                 WorkingDirectory = workspace, UseShellExecute = false, CreateNoWindow = true,
                 RedirectStandardOutput = true, RedirectStandardError = true,
@@ -55,6 +57,19 @@ namespace OfficeGit.VisioAddin
                 finally { job.Dispose(); process.Dispose(); }
                 throw;
             }
+        }
+
+        private static string FindUiDirectory()
+        {
+            string envDir = Environment.GetEnvironmentVariable("OFFICEGIT_UI_DIR");
+            if (!string.IsNullOrWhiteSpace(envDir) && File.Exists(Path.Combine(envDir, "index.html"))) return envDir;
+            string dllDir = Path.GetDirectoryName(typeof(ServeHost).Assembly.Location) ?? "";
+            foreach (string rel in new[] { "ui", "..\\..\\..\\ui", "..\\..\\ui" })
+            {
+                string cand = Path.GetFullPath(Path.Combine(dllDir, rel));
+                if (File.Exists(Path.Combine(cand, "index.html"))) return cand;
+            }
+            return null;
         }
 
         internal async Task<Uri> GetGraphUrlAsync(string path)
