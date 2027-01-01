@@ -122,11 +122,23 @@ namespace OfficeGit.ExcelAddin
                     throw new FileNotFoundException("OFFICEGIT_BIN 必须指向实际存在的可执行文件（绝对路径）。");
                 return configured;
             }
+            foreach (var target in new[] { EnvironmentVariableTarget.User, EnvironmentVariableTarget.Machine })
+            {
+                string regBin = Environment.GetEnvironmentVariable("OFFICEGIT_BIN", target);
+                if (!string.IsNullOrWhiteSpace(regBin) && IsAbsolutePath(regBin) && File.Exists(regBin))
+                    return regBin;
+            }
             foreach (string entry in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(';'))
             {
                 string directory = Environment.ExpandEnvironmentVariables(entry.Trim().Trim('"'));
                 if (!IsAbsolutePath(directory)) continue;
                 string candidate = Path.Combine(directory, "officegit.exe");
+                if (File.Exists(candidate)) return candidate;
+            }
+            string dllDir = Path.GetDirectoryName(typeof(OfficeGitBridge).Assembly.Location) ?? "";
+            foreach (string rel in new[] { "officegit.exe", "..\\..\\..\\target\\release\\officegit.exe", "..\\..\\target\\release\\officegit.exe" })
+            {
+                string candidate = Path.GetFullPath(Path.Combine(dllDir, rel));
                 if (File.Exists(candidate)) return candidate;
             }
             throw new FileNotFoundException("找不到 officegit.exe。请设置 OFFICEGIT_BIN 或将其目录加入 PATH。");
