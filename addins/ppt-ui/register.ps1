@@ -16,7 +16,6 @@ $classes = @{
     'OfficeGit.PptAddin.Connect' = '{1AF5F985-BCC6-4C4A-949B-0D031BA5A350}'
     'OfficeGit.PptAddin.HistoryPane' = '{C9159074-9E84-462B-A62F-BC30E582EA56}'
 }
-Write-Warning 'This script does not create ProgID-to-CLSID mappings. PowerPoint and the task pane require those mappings to be provisioned separately.'
 if (-not $PSCmdlet.ShouldProcess("HKCU ($PowerPointArchitecture)", 'Register OfficeGit PowerPoint add-in')) { return }
 
 function Set-RegistryValues($path, $values) {
@@ -45,9 +44,11 @@ try {
         $server[''] = 'mscoree.dll'
         $server.ThreadingModel = 'Both'
         Set-RegistryValues "$path\InprocServer32" $server
+        Set-RegistryValues "Software\Classes\$progId" @{ '' = $class }
+        Set-RegistryValues "Software\Classes\$progId\CLSID" @{ '' = $clsid }
         if ($progId -like '*.HistoryPane') { Set-RegistryValues "$path\Control" @{} }
     }
-    Set-RegistryValues 'Software\Microsoft\Office\PowerPoint\Addins\OfficeGit.PptAddin' @{
+    Set-RegistryValues 'Software\Microsoft\Office\PowerPoint\Addins\OfficeGit.PptAddin.Connect' @{
         FriendlyName = 'OfficeGit'; Description = 'OfficeGit PowerPoint version control'; LoadBehavior = 3
     }
 }

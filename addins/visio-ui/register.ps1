@@ -38,7 +38,9 @@ try {
     $server[''] = 'mscoree.dll'
     $server.ThreadingModel = 'Both'
     Set-RegistryValues "$path\InprocServer32" $server
-    Set-RegistryValues 'Software\Microsoft\Visio\Addins\OfficeGit.VisioAddin' @{
+    Set-RegistryValues "Software\Classes\$progId" @{ '' = $progId }
+    Set-RegistryValues "Software\Classes\$progId\CLSID" @{ '' = $clsid }
+    Set-RegistryValues 'Software\Microsoft\Visio\Addins\OfficeGit.VisioAddin.Connect' @{
         FriendlyName = 'OfficeGit'; Description = 'OfficeGit Visio version control'; LoadBehavior = 3
     }
 }
