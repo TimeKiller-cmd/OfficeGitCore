@@ -184,7 +184,7 @@ def verify_diff(result, label):
     changes = result.get("changes")
     require(isinstance(changes, list), f"{label}: missing changes array")
     for kind, cell in (("value_change", "B2"), ("formula_change", "C2")):
-        require(any(change.get("kind") == kind and change.get("before_cell") == cell
+        require(any(change.get("type") == kind and change.get("before_cell") == cell
                     and change.get("after_cell") == cell
                     and change.get("before") != change.get("after") for change in changes),
                 f"{label}: no {kind} for {cell}: {changes!r}")
