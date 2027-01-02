@@ -5,6 +5,7 @@ mod json;
 mod remote;
 mod serve;
 mod store;
+mod zip;
 
 use digest::sha;
 use json::{J, n, obj, s};
@@ -43,6 +44,7 @@ struct Args {
     file: Option<String>,
     options: BTreeMap<String, String>,
     closed: bool,
+    allow_corrupt: bool,
 }
 impl Args {
     fn parse(raw: &[String]) -> Result<Self> {
@@ -73,6 +75,7 @@ impl Args {
             file: None,
             options: BTreeMap::new(),
             closed: false,
+            allow_corrupt: false,
         };
         while let Some(arg) = args.next() {
             if arg == "--assume-closed"
@@ -80,6 +83,11 @@ impl Args {
                 && !result.closed
             {
                 result.closed = true;
+            } else if arg == "--allow-corrupt"
+                && result.command == "commit"
+                && !result.allow_corrupt
+            {
+                result.allow_corrupt = true;
             } else if allowed.contains(&arg.as_str()) || arg == "--workspace" {
                 let value = args
                     .next()
@@ -179,7 +187,7 @@ fn utf8(path: &Path) -> Result<&str> {
         .ok_or_else(|| Error::args("Path is not Unicode"))
 }
 
-fn run(args: Args) -> Result<J> {
+fn run(args: Args, warnings: &mut Vec<J>) -> Result<J> {
     let root = canonical(Path::new(args.get("--workspace").unwrap_or(".")))?;
     if !root.is_dir() {
         return Err(Error::args("Workspace must be a directory"));
@@ -337,6 +345,20 @@ fn run(args: Args) -> Result<J> {
                 }
             }
             let bytes = store::read_shared(&path)?;
+            let corrupt = path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| {
+                    ["xlsx", "pptx", "vsdx", "docx"]
+                        .iter()
+                        .any(|known| ext.eq_ignore_ascii_case(known))
+                })
+                && !zip::is_complete(&bytes);
+            if corrupt && !args.allow_corrupt {
+                return Err(Error::integrity(
+                    "Office package is corrupt or truncated; pass --allow-corrupt to archive raw bytes",
+                ));
+            }
             let digest = sha(&bytes);
             let revision = obj([
                 ("rev_id", s(id())),
@@ -359,6 +381,11 @@ fn run(args: Args) -> Result<J> {
             let refs = store::stage(&metadata, branches.data().to_string().as_bytes())?;
             store::save_history(&history_path, doc_id, history)?;
             refs.install(&metadata)?;
+            if corrupt {
+                warnings.push(s(
+                    "CORRUPT_ARCHIVE: committed raw bytes; semantic diff may fail",
+                ));
+            }
             Ok(revision)
         }
         "log" => Ok(obj([
@@ -448,8 +475,8 @@ fn run(args: Args) -> Result<J> {
                 if consumed.try_exists()? {
                     return Err(Error::busy("Preview was already consumed"));
                 }
-                fs::rename(&preview_path, &consumed)?;
                 store::restore(&path, &original, &target)?;
+                fs::rename(&preview_path, &consumed)?;
                 Ok(obj([
                     ("rev_id", s(rev)),
                     ("digest_sha256", s(digest)),
@@ -569,8 +596,8 @@ Run officegit <command> --help for arguments and examples."
             "report.pptx",
         ),
         "commit" => (
-            "<file> -m <message> [--author <name>] [--expected-head <rev>]",
-            "Save a revision. -m sets its message; --author defaults to local; --expected-head rejects a stale head.",
+            "<file> -m <message> [--author <name>] [--expected-head <rev>] [--allow-corrupt]",
+            "Save a revision. --author defaults to local; --expected-head rejects a stale head.\n--allow-corrupt archives raw bytes when the Office ZIP structure check fails.",
             "report.pptx -m \"Update charts\"",
         ),
         "log" => (
@@ -649,11 +676,11 @@ fn main() -> std::process::ExitCode {
         return std::process::ExitCode::SUCCESS;
     }
     let request = s(id());
-    let warnings = J::Arr(vec![]);
+    let mut warnings = Vec::new();
     let result = args
         .ok_or_else(|| Error::args("Arguments must be Unicode"))
         .and_then(|args| Args::parse(&args))
-        .and_then(run);
+        .and_then(|args| run(args, &mut warnings));
     let code = match result {
         Ok(data) => {
             if json {
@@ -664,11 +691,14 @@ fn main() -> std::process::ExitCode {
                         ("requestId", request),
                         ("ok", J::Bool(true)),
                         ("data", data),
-                        ("warnings", warnings)
+                        ("warnings", J::Arr(warnings))
                     ])
                 );
             } else {
                 println!("{data}");
+                for warning in warnings {
+                    eprintln!("{}", warning.str().unwrap());
+                }
             }
             0
         }
@@ -689,7 +719,7 @@ fn main() -> std::process::ExitCode {
                                 ("retryable", J::Bool(false))
                             ])
                         ),
-                        ("warnings", warnings)
+                        ("warnings", J::Arr(warnings))
                     ])
                 );
             } else {

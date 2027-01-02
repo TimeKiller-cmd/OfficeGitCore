@@ -26,6 +26,14 @@ impl Workspace {
         self.call_with_python(args, code, None)
     }
     fn call_with_python(&self, args: &[&str], code: i32, python: Option<&str>) -> J {
+        let response = self.response(args, code, python);
+        assert_eq!(response.get("warnings"), Some(&J::Arr(vec![])));
+        response
+            .get(if code == 0 { "data" } else { "error" })
+            .unwrap()
+            .clone()
+    }
+    fn response(&self, args: &[&str], code: i32, python: Option<&str>) -> J {
         let mut command = Command::new(env!("CARGO_BIN_EXE_officegit"));
         command
             .args(args)
@@ -47,11 +55,7 @@ impl Workspace {
         assert_eq!(response.get("v").and_then(J::uint), Some(1));
         assert!(!value(&response, "requestId").is_empty());
         assert_eq!(response.get("ok"), Some(&J::Bool(code == 0)));
-        assert_eq!(response.get("warnings"), Some(&J::Arr(vec![])));
         response
-            .get(if code == 0 { "data" } else { "error" })
-            .unwrap()
-            .clone()
     }
 }
 impl Drop for Workspace {
@@ -85,7 +89,7 @@ fn help_prints_usage_without_running_commands() {
         }
     }
     for flag in ["--help", "-h"] {
-        for command in ["diff", "serve"] {
+        for command in ["commit", "diff", "serve"] {
             let output = Command::new(env!("CARGO_BIN_EXE_officegit"))
                 .args([command, flag])
                 .output()
@@ -96,6 +100,9 @@ fn help_prints_usage_without_running_commands() {
             assert!(stdout.contains("Example:"));
             if command == "diff" {
                 assert!(stdout.contains("--from <rev> --to <rev>"));
+            }
+            if command == "commit" {
+                assert!(stdout.contains("--allow-corrupt"));
             }
         }
     }
@@ -111,9 +118,9 @@ fn failed_adapter_diff_preserves_original_history_and_snapshots() {
     fs::write(&path, first_bytes).unwrap();
     ws.call(&["init"], 0);
     let document = ws.call(&["add", file], 0);
-    let first = ws.call(&["commit", file, "-m", "first"], 0);
+    let first = commit_corrupt(&ws, file, "first");
     fs::write(&path, b"invalid second package").unwrap();
-    let second = ws.call(&["commit", file, "-m", "second"], 0);
+    let second = commit_corrupt(&ws, file, "second");
     let document_id = value(&document, "documentId");
     let history_path =
         ws.0.join(".officegit/revisions")
@@ -315,8 +322,8 @@ fn moved_original_keeps_history_export_and_restore_preview() {
 fn lifecycle_and_refusal_paths() {
     let ws = Workspace::new();
     let file = "实验.xlsx";
-    let original = b"PK\x03\x04\x00\xff original fixture";
-    let updated = b"PK\x03\x04\x00\xfd updated fixture";
+    let original = b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x01\0a";
+    let updated = b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x01\0b";
     let path = ws.0.join(file);
     fs::write(&path, original).unwrap();
     ws.call(&["init"], 0);
@@ -746,14 +753,14 @@ with ZipFile(sys.argv[1], 'w', ZIP_DEFLATED) as archive:
 fn restore_refuses_open_writer() {
     use std::os::windows::fs::OpenOptionsExt;
     let ws = Workspace::new();
-    let path = ws.0.join("busy.xlsx");
+    let path = ws.0.join("busy.bin");
     fs::write(&path, b"first").unwrap();
     ws.call(&["init"], 0);
-    ws.call(&["add", "busy.xlsx"], 0);
-    let commit = ws.call(&["commit", "busy.xlsx", "-m", "first"], 0);
+    ws.call(&["add", "busy.bin"], 0);
+    let commit = ws.call(&["commit", "busy.bin", "-m", "first"], 0);
     let rev = value(&commit, "rev_id");
     fs::write(&path, b"second").unwrap();
-    let preview = ws.call(&["restore", "busy.xlsx", "--rev", rev], 0);
+    let preview = ws.call(&["restore", "busy.bin", "--rev", rev], 0);
     let writer = fs::OpenOptions::new()
         .write(true)
         .share_mode(7)
@@ -762,7 +769,7 @@ fn restore_refuses_open_writer() {
     ws.call(
         &[
             "restore",
-            "busy.xlsx",
+            "busy.bin",
             "--rev",
             rev,
             "--apply",
@@ -773,4 +780,99 @@ fn restore_refuses_open_writer() {
     );
     drop(writer);
     assert_eq!(fs::read(path).unwrap(), b"second");
+}
+
+fn commit_corrupt(ws: &Workspace, file: &str, message: &str) -> J {
+    let response = ws.response(&["commit", file, "-m", message, "--allow-corrupt"], 0, None);
+    assert_eq!(
+        response.get("warnings"),
+        Some(&J::Arr(vec![s(
+            "CORRUPT_ARCHIVE: committed raw bytes; semantic diff may fail"
+        )]))
+    );
+    response.get("data").unwrap().clone()
+}
+
+fn truncated_xlsx(ws: &Workspace) -> (&'static str, Vec<u8>, J) {
+    let file = "truncated.xlsx";
+    let zip = b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x01\0a";
+    let path = ws.0.join(file);
+    fs::write(&path, zip).unwrap();
+    ws.call(&["init"], 0);
+    ws.call(&["add", file], 0);
+    let first = ws.call(&["commit", file, "-m", "complete"], 0);
+    let truncated = zip[..zip.len() - 1].to_vec();
+    fs::write(&path, &truncated).unwrap();
+    (file, truncated, first)
+}
+
+#[test]
+fn commit_rejects_truncated_xlsx_without_writing_snapshot() {
+    let ws = Workspace::new();
+    let (file, _, first) = truncated_xlsx(&ws);
+    let error = ws.call(&["commit", file, "-m", "truncated"], 8);
+    assert_eq!(value(&error, "code"), "INTEGRITY");
+    assert!(value(&error, "message").contains("--allow-corrupt"));
+    let log = ws.call(&["log", file], 0);
+    assert_eq!(value(&log, "head"), value(&first, "rev_id"));
+    assert_eq!(log.get("revisions"), Some(&J::Arr(vec![first])));
+    assert_eq!(
+        fs::read_dir(ws.0.join(".officegit/objects"))
+            .unwrap()
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn commit_allows_and_exports_truncated_xlsx_with_warning() {
+    let ws = Workspace::new();
+    let (file, truncated, first) = truncated_xlsx(&ws);
+    let forced = commit_corrupt(&ws, file, "truncated");
+    let rev = value(&forced, "rev_id");
+    assert_eq!(value(&forced, "parent"), value(&first, "rev_id"));
+    assert_eq!(value(&ws.call(&["log", file], 0), "head"), rev);
+    ws.call(&["export", file, "--rev", rev, "--out", "export.xlsx"], 0);
+    assert_eq!(fs::read(ws.0.join("export.xlsx")).unwrap(), truncated);
+}
+
+#[cfg(windows)]
+#[test]
+fn restore_retries_same_preview_after_sharing_violation() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let ws = Workspace::new();
+    let file = "busy.bin";
+    let path = ws.0.join(file);
+    let target = b"target\0\xff";
+    let original = b"original\0\xfe";
+    fs::write(&path, target).unwrap();
+    ws.call(&["init"], 0);
+    ws.call(&["add", file], 0);
+    let commit = ws.call(&["commit", file, "-m", "first"], 0);
+    let rev = value(&commit, "rev_id");
+    fs::write(&path, original).unwrap();
+    let preview = ws.call(&["restore", file, "--rev", rev], 0);
+    let apply = [
+        "restore",
+        file,
+        "--rev",
+        rev,
+        "--apply",
+        value(&preview, "previewId"),
+        "--assume-closed",
+    ];
+    let reader = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(&path)
+        .unwrap();
+    let error = ws.call(&apply, 5);
+    assert_eq!(value(&error, "code"), "UNSAFE");
+    assert!(value(&error, "message").contains("Replacement refused:"));
+    assert_eq!(fs::read(&path).unwrap(), original);
+    drop(reader);
+    ws.call(&apply, 0);
+    assert_eq!(fs::read(&path).unwrap(), target);
+    ws.call(&apply, 5);
 }
