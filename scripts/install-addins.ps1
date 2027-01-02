@@ -5,21 +5,21 @@ param(
     [ValidateSet('Auto','x86','x64')] [string]$Architecture = 'Auto',
     [switch]$SkipRustBuild,
     [switch]$BuildOnly,
+    [switch]$Sign,
     [switch]$DryRun
 )
 . "$PSScriptRoot\addins-common.ps1"
 
 $cargo = Get-Command cargo.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-$msbuild = (Get-Command MSBuild.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
-$vswhere = Join-Path ((Get-Item Env:'ProgramFiles(x86)' -ErrorAction SilentlyContinue).Value + '\Microsoft Visual Studio\Installer') 'vswhere.exe'
-if (!$msbuild -and (Test-Path -LiteralPath $vswhere -PathType Leaf)) {
-    $msbuild = & $vswhere -latest -products '*' -requires Microsoft.Component.MSBuild -find 'MSBuild\**\Bin\MSBuild.exe' | Select-Object -First 1
+$csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+if (!(Test-Path -LiteralPath $csc -PathType Leaf)) {
+    $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework\v4.0.30319\csc.exe'
 }
 $stage = Join-Path $Install ('build-' + [guid]::NewGuid().ToString('N'))
 $target = Join-Path $stage 'cargo'
 $plans = @()
 Write-Host "Install: $Install; configuration: $Configuration; stage: $stage"
-Write-Host "Cargo: $($cargo.Source); MSBuild: $msbuild"
+Write-Host "Cargo: $($cargo.Source); CSC: $csc"
 if ($SkipRustBuild) { Write-Host "Reuse $Core (present: $(Test-Path -LiteralPath $Core -PathType Leaf))" }
 else { Write-Host "BUILD $target\$($Configuration.ToLowerInvariant())\officegit.exe -> $Core (Cargo --offline --locked)" }
 foreach ($name in ($Hosts | Select-Object -Unique)) {
@@ -39,7 +39,7 @@ foreach ($name in ($Hosts | Select-Object -Unique)) {
 }
 if ($DryRun) { return }
 if ($PSVersionTable.PSEdition -eq 'Core') { throw 'Use Windows PowerShell 5.1 (powershell.exe).' }
-if (!$msbuild) { throw 'MSBuild with .NET Framework 4.8 targeting pack is required.' }
+if (!(Test-Path -LiteralPath $csc -PathType Leaf)) { throw "C# compiler not found: $csc" }
 if (!$SkipRustBuild -and !$cargo) { throw 'Cargo was not found.' }
 if ($SkipRustBuild -and !(Test-Path -LiteralPath $Core -PathType Leaf)) { throw "Missing prebuilt $Core" }
 foreach ($plan in $plans) {
@@ -64,17 +64,31 @@ try {
     }
     foreach ($plan in $plans) {
         $spec = $plan.Spec
-        $build = Join-Path $stage $spec.Name
-        & $msbuild $spec.Project /nologo /nr:false /t:Build "/p:Configuration=$Configuration" "/p:OutputPath=$build\bin" "/p:BaseIntermediateOutputPath=$build\obj\" "/p:IntermediateOutputPath=$build\obj" /p:RegisterForComInterop=false
-        if ($LASTEXITCODE -ne 0) { throw "MSBuild failed for $($spec.Name): $LASTEXITCODE" }
-        $dll = Join-Path $build "bin\$($spec.Assembly).dll"
+        $build = Join-Path $stage "$($spec.Name)\bin"
+        New-Item -ItemType Directory -Path $build -Force | Out-Null
+        $dll = Join-Path $build "$($spec.Assembly).dll"
+        $projDir = Split-Path -Parent $spec.Project
+        [xml]$projXml = Get-Content -LiteralPath $spec.Project -Encoding UTF8
+        $ns = New-Object System.Xml.XmlNamespaceManager($projXml.NameTable)
+        $ns.AddNamespace('msb', 'http://schemas.microsoft.com/developer/msbuild/2003')
+        $sources = @($projXml.SelectNodes('//msb:Compile/@Include', $ns) | ForEach-Object { Join-Path $projDir $_.Value })
+        $refs = @($projXml.SelectNodes('//msb:Reference/@Include', $ns) | ForEach-Object { "/reference:$($_.Value).dll" })
+        $cscArgs = @('/nologo', '/target:library', '/platform:anycpu', '/utf8output', '/warn:4', '/warnaserror', "/out:$dll")
+        if ($Configuration -eq 'Release') { $cscArgs += '/optimize+' } else { $cscArgs += '/debug:full' }
+        $cscArgs += $refs
+        $cscArgs += $sources
+        & $csc @cscArgs
+        if ($LASTEXITCODE -ne 0) { throw "csc.exe failed for $($spec.Name): $LASTEXITCODE" }
         $plan | Add-Member -NotePropertyName BuiltDll -NotePropertyValue $dll
         $plan | Add-Member -NotePropertyName Writes -NotePropertyValue (Get-Writes $spec $dll $spec.Dll)
     }
     if (!$SkipRustBuild) { Copy-Item -LiteralPath (Join-Path $target "$($Configuration.ToLowerInvariant())\officegit.exe") -Destination $Core -Force }
+    $signTargets = @()
+    if (!$SkipRustBuild) { $signTargets += $Core }
     foreach ($plan in $plans) {
         if ($BuildOnly) {
             Copy-Item -LiteralPath $plan.BuiltDll -Destination $plan.Spec.Dll -Force
+            $signTargets += $plan.Spec.Dll
             Write-Host "Built $($plan.Spec.Dll) without registration."
             continue
         }
@@ -82,9 +96,13 @@ try {
         try {
             $trees = Get-Trees $plan.Spec $root
             Copy-Item -LiteralPath $plan.BuiltDll -Destination $plan.Spec.Dll -Force
+            $signTargets += $plan.Spec.Dll
             Set-Registration $root $plan.Writes $trees $null
             Write-Host "Installed $($plan.Spec.ProgId) [$($plan.Arch)]"
         } finally { $root.Dispose() }
+    }
+    if ($Sign -and $signTargets.Count -gt 0) {
+        & "$PSScriptRoot\sign-binaries.ps1" -Paths $signTargets -CreateIfMissing
     }
 } finally {
     try {
