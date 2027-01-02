@@ -39,11 +39,13 @@ pub fn compare_bytes(path: &Path, before: &[u8], after: &[u8]) -> Result<(String
         "xlsx" => Some(include_bytes!("../adapters/excel/excel_diff.py").as_slice()),
         "pptx" => Some(include_bytes!("../adapters/ppt/ppt_diff.py").as_slice()),
         "vsdx" => Some(include_bytes!("../adapters/visio/visio_diff.py").as_slice()),
+        "docx" => Some(include_str!("../adapters/word/word_diff.py").as_bytes()),
         _ => None,
     };
     if let Some(script) = adapter {
         let (changes, unsupported) = semantic(&extension, script, before, after)?;
-        return Ok((extension, changes, unsupported));
+        let format = if extension == "docx" { "word".into() } else { extension };
+        return Ok((format, changes, unsupported));
     }
     let changes = if before == after {
         vec![]

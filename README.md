@@ -4,11 +4,11 @@
 
 ## 构建和验证
 
-语义比较及其集成测试需要 Python 3.11+ 和 `openpyxl`、`python-pptx`、`lxml`。默认使用 PATH 中的 `python`；可用环境变量 `OFFICEGIT_PYTHON` 指定解释器（不含命令行参数）。下例假设 PATH 中的 Python 已安装依赖。
+语义比较及其集成测试需要 Python 3.11+。Word 适配器只用标准库；运行全套测试还需 `openpyxl`、`python-pptx`、`lxml`。默认使用 PATH 中的 `python`；可用环境变量 `OFFICEGIT_PYTHON` 指定解释器（不含命令行参数）。
 
 ```powershell
 cargo test --offline
-foreach ($adapter in 'excel', 'ppt', 'visio') {
+foreach ($adapter in 'excel', 'ppt', 'visio', 'word') {
     Push-Location "adapters/$adapter"
     try { python -B -W error -m unittest discover -s tests }
     finally { Pop-Location }
@@ -41,6 +41,7 @@ officegit diff report.pptx --from <rev1> --to <rev2> --json
 - Excel（`.xlsx`）：工作表、行、列、单元格值与公式；不计算公式。
 - PowerPoint（`.pptx`）：幻灯片顺序、增删页、形状文字、表格、演讲者备注和嵌入图片的增删与替换；不比较图片位置、裁剪或外链内容。
 - Visio（`.vsdx`）：形状位置、文字及连接端点。
+- Word（`.docx`，返回 `format: "word"`）：历史版本及工作副本均支持比较正文段落、表格单元格与行、嵌入图片（按媒体 SHA-256）。位置从 1 开始。样式、脚注尾注、页眉页脚、修订、Zotero 域代码、公式和批注不作结构化比较。仅支持常见的 Transitional OOXML。
 - 其他格式：比较快照字节，并报告变化前后的 SHA-256 和大小；不调用 Python。
 
 `--json` 返回 v1 信封：成功时 `data` 包含版本标识、格式、`changes` 和 `unsupported`；未传该选项时直接输出数据对象。适配器失败会报错，不会悄悄回退。语义比较只覆盖各自支持的对象；空变化列表不等于文件字节相同。

@@ -546,7 +546,7 @@ impl Server {
             .and_then(|v| v.to_str())
             .unwrap_or_default()
             .to_ascii_lowercase();
-        if matches!(ext.as_str(), "xlsx" | "pptx" | "vsdx") {
+        if matches!(ext.as_str(), "xlsx" | "pptx" | "vsdx" | "docx") {
             let (format, changes, unsupported) =
                 crate::diff::compare_bytes(&disk, &before, &after).map_err(core_error)?;
             let changed = matches!(&changes, J::Arr(items) if !items.is_empty());

@@ -174,3 +174,83 @@ fn serve_workspace_over_tcp() {
     assert_eq!(data(get(&log)), history);
     assert_eq!(fs::read_to_string(doc).unwrap(), "one\nthree\n");
 }
+
+#[test]
+fn word_diff_compares_commits_and_working_copy() {
+    let root = Workspace(std::env::temp_dir().join(format!(
+        "officegit-word-{}-{}",
+        std::process::id(),
+        SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+    )));
+    fs::create_dir(&root.0).unwrap();
+    let ui = root.0.join("ui");
+    fs::create_dir(&ui).unwrap();
+    let python = std::env::var_os("OFFICEGIT_PYTHON").unwrap_or_else(|| "python".into());
+    let fixtures = r#"
+from zipfile import ZipFile
+for path, text in [('Draft.DOCX', 'first'), ('next.docx', '第二版 🐉')]:
+    with ZipFile(path, 'w') as package:
+        package.writestr('word/document.xml', f'''<w:document
+          xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+          xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml">
+          <w:body><w:p w14:paraId="12345678"><w:r><w:t>{text}</w:t></w:r></w:p></w:body>
+        </w:document>''')
+"#;
+    let generated = Command::new(python)
+        .current_dir(&root.0)
+        .args(["-B", "-X", "utf8", "-c", fixtures])
+        .output()
+        .unwrap();
+    assert!(generated.status.success(), "{:?}", generated);
+
+    let exe = env!("CARGO_BIN_EXE_officegit");
+    let cli = |args: &[&str]| {
+        let output = Command::new(exe)
+            .args(args)
+            .arg("--workspace")
+            .arg(&root.0)
+            .arg("--json")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{:?}", output);
+        data((200, String::from_utf8(output.stdout).unwrap()))
+    };
+    cli(&["init"]);
+    cli(&["add", "Draft.DOCX"]);
+    let first = cli(&["commit", "Draft.DOCX", "-m", "first"]);
+    fs::copy(root.0.join("next.docx"), root.0.join("Draft.DOCX")).unwrap();
+
+    let mut server = Server(
+        Command::new(exe)
+            .args(["serve", "--port", "0", "--workspace"])
+            .arg(&root.0)
+            .arg("--ui-dir")
+            .arg(&ui)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let reader = BufReader::new(server.0.stdout.take().unwrap());
+    let (send, receive) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = send.send(reader.lines().next().transpose());
+    });
+    let ready = parse(&receive.recv_timeout(Duration::from_secs(15)).unwrap().unwrap().unwrap()).unwrap();
+    let authority = ready.get("url").and_then(J::str).unwrap().strip_prefix("http://").unwrap();
+    let working = data(request(authority, "GET", "/api/working-diff?path=Draft.DOCX", None, ""));
+    assert_eq!(working.get("changed"), Some(&J::Bool(true)));
+    let second = cli(&["commit", "Draft.DOCX", "-m", "second"]);
+    let historical = cli(&[
+        "diff", "Draft.DOCX", "--from", first.get("rev_id").and_then(J::str).unwrap(),
+        "--to", second.get("rev_id").and_then(J::str).unwrap(),
+    ]);
+    for result in [working, historical] {
+        assert_eq!(result.get("format").and_then(J::str), Some("word"));
+        assert!(matches!(result.get("unsupported"), Some(J::Arr(values)) if values.contains(&s("omml_equations"))));
+        let Some(J::Arr(changes)) = result.get("changes") else { panic!("missing changes") };
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].get("type").and_then(J::str), Some("paragraph_changed"));
+        assert_eq!(changes[0].get("before").and_then(J::str), Some("first"));
+        assert_eq!(changes[0].get("after").and_then(J::str), Some("第二版 🐉"));
+    }
+}
