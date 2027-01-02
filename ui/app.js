@@ -20,6 +20,41 @@ const head = () => state.status?.head ?? null;
 const currentBranch = () => state.branch || state.status?.branch || '';
 const get = (route, query) => request(route, { query });
 const post = (route, body) => request(route, { body });
+const webview = window.chrome && window.chrome.webview;
+let savedCheckId = 0;
+
+async function requireSaved(route) {
+  const action = route === 'commit' ? '提交' : '恢复';
+  if (!webview) {
+    if (!window.confirm('请确认文档已在 Office 中保存，再继续' + action + '。')) throw new Error('已取消' + action + '。');
+    return;
+  }
+  const id = ++savedCheckId;
+  const result = await new Promise((resolve, reject) => {
+    const cleanup = () => {
+      clearTimeout(timer);
+      webview.removeEventListener('message', onMessage);
+    };
+    const onMessage = ({data}) => {
+      if (data?.type !== 'officegit:saved-result' || data.id !== id) return;
+      cleanup();
+      resolve(data);
+    };
+    const timer = setTimeout(() => {
+      cleanup();
+      reject(new Error('Office 保存状态校验超时，未执行' + action + '。请重试。'));
+    }, 3000);
+    try {
+      webview.addEventListener('message', onMessage);
+      webview.postMessage('officegit:check-saved:' + id);
+    } catch {
+      cleanup();
+      reject(new Error('无法校验 Office 保存状态，未执行' + action + '。'));
+    }
+  });
+  if (result.available !== true) throw new Error('无法校验 Office 保存状态，请激活此窗格对应的文档后重试。');
+  if (result.saved !== true) throw new Error('文档有未保存修改，请先在 Office 中保存后再' + action + '。');
+}
 
 async function request(route, { query, body } = {}) {
   const url = '/api/' + route + (query ? '?' + new URLSearchParams(query) : '');
@@ -289,6 +324,7 @@ async function mutate(route, body, message, preferred) {
   state.busy = true;
   updateControls();
   try {
+    if (route === 'commit' || route === 'restore/apply') await requireSaved(route);
     const result = await post(route, body);
     if (message) notify(message);
     if (preferred !== false) await refresh(preferred);

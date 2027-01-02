@@ -87,7 +87,9 @@ namespace OfficeGit.ExcelAddin
     public sealed class Connect : IDTExtensibility2, IRibbonExtensibility, ICustomTaskPaneConsumer, IRibbonCallbacks
     {
         private const string PaneProgId = "OfficeGit.ExcelAddin.HistoryPane";
-        private readonly Dictionary<int, _CustomTaskPane> panes = new Dictionary<int, _CustomTaskPane>();
+        private readonly Dictionary<int, Tuple<_CustomTaskPane, HistoryPaneControl>> panes =
+            new Dictionary<int, Tuple<_CustomTaskPane, HistoryPaneControl>>();
+        private Timer windowMonitor;
         private dynamic excel;
         private ICTPFactory factory;
 
@@ -158,25 +160,28 @@ namespace OfficeGit.ExcelAddin
                 object window = excel.ActiveWindow;
                 if (window == null) throw new InvalidOperationException("请先打开工作簿。");
                 int windowId = (int)((dynamic)window).Hwnd;
-                _CustomTaskPane pane;
-                HistoryPaneControl history = null;
-                if (panes.TryGetValue(windowId, out pane))
+                Tuple<_CustomTaskPane, HistoryPaneControl> entry;
+                if (!panes.TryGetValue(windowId, out entry))
                 {
-                    try { history = (HistoryPaneControl)pane.ContentControl; }
-                    catch (COMException) { panes.Remove(windowId); pane = null; }
-                }
-                if (pane == null)
-                {
-                    pane = factory.CreateCTP(PaneProgId, "OfficeGit 提交图", window);
+                    var pane = factory.CreateCTP(PaneProgId, "OfficeGit 提交图", window);
                     pane.DockPosition = MsoCTPDockPosition.msoCTPDockPositionRight;
                     pane.DockPositionRestrict = MsoCTPDockPositionRestrict.msoCTPDockPositionRestrictNoChange;
                     pane.Width = 410;
-                    history = (HistoryPaneControl)pane.ContentControl;
-                    panes.Add(windowId, pane);
+                    var history = (HistoryPaneControl)pane.ContentControl;
                     history.Bind(() => ReadWorkbook(windowId));
+                    entry = Tuple.Create(pane, history);
+                    var created = entry;
+                    history.Disposed += (sender, args) => ForgetPane(windowId, created);
+                    panes.Add(windowId, entry);
+                    if (windowMonitor == null)
+                    {
+                        windowMonitor = new Timer { Interval = 1000 };
+                        windowMonitor.Tick += CheckClosedWindows;
+                    }
+                    windowMonitor.Start();
                 }
-                pane.Visible = true;
-                history.InvokeRibbonAction(action);
+                entry.Item1.Visible = true;
+                entry.Item2.InvokeRibbonAction(action);
             }
             catch (Exception error)
             {
@@ -208,22 +213,55 @@ namespace OfficeGit.ExcelAddin
             }
         }
 
+        private void ForgetPane(int key, Tuple<_CustomTaskPane, HistoryPaneControl> entry)
+        {
+            Tuple<_CustomTaskPane, HistoryPaneControl> current;
+            if (panes.TryGetValue(key, out current) && ReferenceEquals(current, entry)) panes.Remove(key);
+            if (panes.Count == 0 && windowMonitor != null) windowMonitor.Stop();
+        }
+
+        private void CheckClosedWindows(object sender, EventArgs args)
+        {
+            if (excel == null || panes.Count == 0) return;
+            var open = new HashSet<int>();
+            try
+            {
+                dynamic windows = excel.Windows;
+                int count = (int)windows.Count;
+                for (int index = 1; index <= count; index++) open.Add((int)windows[index].Hwnd);
+            }
+            catch (COMException) { return; }
+            catch (RuntimeBinderException) { return; }
+            foreach (var pair in new List<KeyValuePair<int, Tuple<_CustomTaskPane, HistoryPaneControl>>>(panes))
+            {
+                if (open.Contains(pair.Key)) continue;
+                ForgetPane(pair.Key, pair.Value);
+                ReleasePane(pair.Value);
+            }
+        }
+
+        private static void ReleasePane(Tuple<_CustomTaskPane, HistoryPaneControl> entry)
+        {
+            try { entry.Item2.Dispose(); }
+            finally
+            {
+                try { entry.Item1.Delete(); }
+                catch (COMException) { }
+            }
+        }
+
         private void Disconnect()
         {
             excel = null;
             factory = null;
-            foreach (var pane in panes.Values)
+            if (windowMonitor != null)
             {
-                try
-                {
-                    var history = pane.ContentControl as HistoryPaneControl;
-                    if (history != null) history.Dispose();
-                }
-                catch (COMException) { }
-                try { pane.Delete(); }
-                catch (COMException) { }
+                windowMonitor.Dispose();
+                windowMonitor = null;
             }
+            var closing = new List<Tuple<_CustomTaskPane, HistoryPaneControl>>(panes.Values);
             panes.Clear();
+            foreach (var entry in closing) ReleasePane(entry);
         }
     }
 }

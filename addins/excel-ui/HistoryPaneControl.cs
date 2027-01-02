@@ -5,6 +5,7 @@ using System.IO;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Threading.Tasks;
+using System.Web.Script.Serialization;
 using System.Windows.Forms;
 
 namespace OfficeGit.ExcelAddin
@@ -138,9 +139,7 @@ namespace OfficeGit.ExcelAddin
             if (web != null && host != null && host.IsRunning && string.Equals(webPath, path, StringComparison.OrdinalIgnoreCase)) return;
             CloseWeb();
             var type = LoadWebType();
-            string workspace;
-            try { workspace = OfficeGitBridge.FindWorkspace(path); }
-            catch (InvalidOperationException) { workspace = Path.GetDirectoryName(path); }
+            string workspace = OfficeGitBridge.TryFindWorkspace(path) ?? Path.GetDirectoryName(path);
             web = (Control)Activator.CreateInstance(type);
             web.Dock = DockStyle.Fill;
             var creation = type.GetProperty("CreationProperties");
@@ -159,11 +158,13 @@ namespace OfficeGit.ExcelAddin
             if (IsDisposed) return;
             dynamic core = type.GetProperty("CoreWebView2").GetValue(web, null);
             core.Settings.AreHostObjectsAllowed = false;
+            core.Settings.IsWebMessageEnabled = true;
             core.Settings.AreDevToolsEnabled = false;
             core.Settings.AreDefaultContextMenusEnabled = false;
             Hook((object)core, "NewWindowRequested", "BlockNewWindow");
             Hook((object)core, "NavigationStarting", "CheckNavigation");
             Hook((object)core, "NavigationCompleted", "CompleteNavigation");
+            Hook((object)core, "WebMessageReceived", "CheckSaved");
             var server = host = new ServeHost(workspace);
             var endpoint = await server.GetGraphUrlAsync(path);
             if (IsDisposed) return;
@@ -258,6 +259,29 @@ namespace OfficeGit.ExcelAddin
         private void CompleteNavigation(object sender, EventArgs args)
         {
             if (loaded != null) loaded.TrySetResult((bool)((dynamic)args).IsSuccess);
+        }
+
+        private void CheckSaved(object sender, EventArgs args)
+        {
+            const string prefix = "officegit:check-saved:";
+            dynamic message = args;
+            if (IsDisposed || url == null || webPath == null ||
+                !string.Equals((string)message.Source, url.AbsoluteUri, StringComparison.Ordinal)) return;
+            try
+            {
+                var serializer = new JavaScriptSerializer();
+                string request = serializer.DeserializeObject((string)message.WebMessageAsJson) as string;
+                int id;
+                if (request == null || !request.StartsWith(prefix, StringComparison.Ordinal) ||
+                    !int.TryParse(request.Substring(prefix.Length), out id) || id <= 0) return;
+                var document = readWorkbook();
+                bool available = string.Equals(document.Path, webPath, StringComparison.OrdinalIgnoreCase);
+                ((dynamic)sender).PostWebMessageAsJson(serializer.Serialize(new
+                {
+                    type = "officegit:saved-result", id, available, saved = available && document.Saved
+                }));
+            }
+            catch (Exception error) { System.Diagnostics.Trace.TraceWarning("OfficeGit Saved check: {0}", error.GetType().Name); }
         }
 
         private void CloseWeb()

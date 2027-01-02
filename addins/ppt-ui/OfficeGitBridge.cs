@@ -108,9 +108,16 @@ namespace OfficeGit.PptAddin
 
         internal static string FindWorkspace(string path)
         {
+            string workspace = TryFindWorkspace(path);
+            if (workspace != null) return workspace;
+            throw new DirectoryNotFoundException("未找到 OfficeGit 工作区。请先初始化工作区并登记文档。");
+        }
+
+        internal static string TryFindWorkspace(string path)
+        {
             for (var directory = new DirectoryInfo(Path.GetDirectoryName(path)); directory != null; directory = directory.Parent)
                 if (Directory.Exists(Path.Combine(directory.FullName, ".officegit"))) return directory.FullName;
-            throw new DirectoryNotFoundException("未找到 OfficeGit 工作区。请先初始化工作区并登记演示文稿。");
+            return null;
         }
 
         internal static string FindExecutable()
